@@ -29,6 +29,15 @@ export interface GrantRow {
   readonly consumed_at: Date | null;
   readonly revoked_at: Date | null;
   readonly created_at: Date;
+  /**
+   * Разбор, который занял одноразовое право (итерация 47).
+   *
+   * `report_id` заполнен, `consumed_at` ещё NULL — право занято, но не
+   * израсходовано: провал генерации вернёт его человеку. Обратное состояние
+   * (`consumed_at` без `report_id`) бывает только у прав, израсходованных до
+   * появления заявки, — их не пересчитываем.
+   */
+  readonly report_id: string | null;
 }
 
 export interface GrantIssueInput {
@@ -47,7 +56,7 @@ export interface GrantIssueInput {
 }
 
 const GRANT_COLUMNS = `id, user_id, kind, source, code_id, days, starts_at, expires_at,
-                       consumed_at, revoked_at, created_at`;
+                       consumed_at, revoked_at, created_at, report_id`;
 
 @Injectable()
 export class GrantsRepository {
@@ -172,6 +181,118 @@ export class GrantsRepository {
     );
 
     return rows.rows;
+  }
+
+  /**
+   * Занять одноразовое право под конкретный разбор (итерация 47).
+   *
+   * Почему не `consumed_at` сразу: обещание «право на разбор, а не на попытку»
+   * (1.6.17). Провал генерации не должен сжигать подарок, поэтому заказ только
+   * **занимает** право (`report_id`), а `consumed_at` ставит `settleClaimed`
+   * после готового текста.
+   *
+   * Почему `FOR UPDATE SKIP LOCKED`: два одновременных заказа по одному праву
+   * брали одно и то же право, и оба получали бесплатный разбор. Здесь
+   * проигравший видит `null` — и заказ отвечает отказом, а не вторым текстом.
+   * `report_id IS NULL` в подзапросе обязателен отдельно: `SKIP LOCKED` не
+   * защищает от строки, занятой в **закоммиченной** транзакции.
+   */
+  async claimForReport(client: PoolClient, userId: string, reportId: string): Promise<GrantRow | null> {
+    const row = await client.query<GrantRow>(
+      `UPDATE grants
+          SET report_id = $2
+        WHERE id = (
+          SELECT id FROM grants
+           WHERE user_id = $1
+             AND kind = 'single_report'
+             AND consumed_at IS NULL
+             AND report_id IS NULL
+             AND revoked_at IS NULL
+           ORDER BY created_at
+           LIMIT 1
+           FOR UPDATE SKIP LOCKED
+        )
+        RETURNING ${GRANT_COLUMNS}`,
+      [userId, reportId],
+    );
+
+    return row.rows[0] ?? null;
+  }
+
+  /**
+   * Право, занятое разбором этой карты, если разбор ещё жив.
+   *
+   * Нужно `/me.report_access?chart_id=…`: пока текст собирается, право уже
+   * занято и в `singleReports` его нет, но человеку разбор **уже принадлежит**
+   * — иначе экран честно показывал бы «нужно купить» на заказ, который только
+   * что принят.
+   */
+  async claimedForChart(userId: string, chartId: string): Promise<GrantRow | null> {
+    return this.db.queryOne<GrantRow>(
+      `SELECT g.id, g.user_id, g.kind, g.source, g.code_id, g.days, g.starts_at,
+              g.expires_at, g.consumed_at, g.revoked_at, g.created_at, g.report_id
+         FROM grants g
+         JOIN reports r ON r.id = g.report_id
+        WHERE g.user_id = $1
+          AND g.kind = 'single_report'
+          AND g.revoked_at IS NULL
+          AND r.chart_id = $2
+          AND r.kind = 'report'
+          AND r.status NOT IN ('failed', 'refunded')
+        LIMIT 1`,
+      [userId, chartId],
+    );
+  }
+
+  /**
+   * Погасить занятое право: `consumed_at = now()` ровно один раз.
+   *
+   * `AND consumed_at IS NULL` — вторая половина защиты от двойного расхода: два
+   * обработчика одного разбора (повторный запуск джоба) не должны «списать»
+   * право дважды. `null` в ответе значит «этот разбор право не занимал» —
+   * например, он оплачен деньгами или собран до появления заявок.
+   */
+  async settleClaimed(client: PoolClient, reportId: string): Promise<GrantRow | null> {
+    const row = await client.query<GrantRow>(
+      `UPDATE grants
+          SET consumed_at = now()
+        WHERE report_id = $1 AND consumed_at IS NULL
+        RETURNING ${GRANT_COLUMNS}`,
+      [reportId],
+    );
+
+    return row.rows[0] ?? null;
+  }
+
+  /**
+   * Вернуть право, если разбор так и не собрался.
+   *
+   * Только занятое и ещё не израсходованное (`consumed_at IS NULL`): у готового
+   * разбора возврат означал бы второй бесплатный по тому же праву.
+   */
+  async releaseClaim(reportId: string): Promise<boolean> {
+    const rows = await this.db.query<{ id: string }>(
+      `UPDATE grants
+          SET report_id = NULL
+        WHERE report_id = $1 AND consumed_at IS NULL
+        RETURNING id`,
+      [reportId],
+    );
+
+    return rows.length > 0;
+  }
+
+  /** Есть ли у человека израсходованное (погашенное) право на разбор. */
+  async hasSettledSingleReport(userId: string): Promise<boolean> {
+    const row = await this.db.queryOne<{ one: number }>(
+      `SELECT 1 AS one FROM grants
+        WHERE user_id = $1 AND kind = 'single_report'
+          AND consumed_at IS NOT NULL AND revoked_at IS NULL
+        LIMIT 1`,
+      [userId],
+    );
+
+    return row !== null;
   }
 
   /**
