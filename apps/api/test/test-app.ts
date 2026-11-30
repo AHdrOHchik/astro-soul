@@ -30,6 +30,7 @@ export interface TestContextOptions {
     | 'health'
     | 'isConfigured'
     | 'forecastFacts'
+    | 'solar'
   >;
   /** Подмена Bot API: никаких сетевых вызовов в тестах. */
   readonly telegram?: Pick<

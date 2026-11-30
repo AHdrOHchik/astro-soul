@@ -88,6 +88,9 @@ describe('report_access: одна сборка, одно решение', () => 
       'modules/entitlements/access.service.ts', // сама дверь (и `hasAccess`)
       'modules/me/me.service.ts', // `Me.report_access`
       'modules/reports/reports.service.ts', // заказ и `GET /reports/{id}`
+      // Итерация 48: заказ карты года спрашивает ту же дверь, а не свою
+      // копию решения. Право у года то же (`grants`), поэтому и вход один.
+      'modules/solar/solar.service.ts',
     ]);
   });
 

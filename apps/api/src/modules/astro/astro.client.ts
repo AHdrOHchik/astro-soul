@@ -46,6 +46,51 @@ export interface AstroTransitReport {
   readonly engine_version: string;
 }
 
+/**
+ * Ответ `POST /solar` (итерация 48): момент возврата Солнца и карта соляра.
+ *
+ * `delta_deg` и `tolerance_deg` приходят наружу не для красоты: по ним API
+ * пишет в лог, что соляр сошёлся с натальной долготой, и это единственное
+ * место, где видно расхождение, если движок когда-нибудь поменяется.
+ */
+export interface AstroSolar {
+  readonly deterministic: boolean;
+  readonly solar_year_start: string;
+  readonly solar_year_end: string;
+  readonly return_utc: string;
+  readonly return_local: string;
+  readonly natal_sun_longitude: number;
+  readonly return_sun_longitude: number;
+  readonly delta_deg: number;
+  readonly tolerance_deg: number;
+  readonly steps: number;
+  readonly houses_reliable: boolean;
+  readonly natal_time_known: boolean;
+  readonly engine_version: string;
+  readonly engine_mode: 'fallback' | 'swisseph';
+  readonly place: {
+    readonly label: string;
+    readonly name: string;
+    readonly region: string | null;
+    readonly country: string;
+    readonly lat: number;
+    readonly lon: number;
+    readonly tz: string;
+  };
+  readonly chart: AstroChartData;
+  readonly aspects_to_natal: readonly AstroSolarAspect[];
+}
+
+/** Аспект планеты соляра к натальной планете. */
+export interface AstroSolarAspect {
+  readonly solar: string;
+  readonly natal: string;
+  readonly type: string;
+  readonly type_ru: string;
+  readonly orb: number;
+  readonly strength: number;
+}
+
 export type WheelTheme = 'dark' | 'light';
 
 /** Вход `POST /pdf/build`: только безопасные строки, ни одного ПДн. */
@@ -163,6 +208,19 @@ export class AstroClient {
 
   async createChart(input: AstroBirthInput): Promise<AstroChartData> {
     return this.post<AstroChartData>('/chart', input);
+  }
+
+  /**
+   * `POST /solar` — соляр на год `year`.
+   *
+   * Год передаёт API, а не сайдкар: у движка нет часов, и «текущий год» — это
+   * решение продукта (какой солярный год сейчас идёт), а не астрономия.
+   */
+  async solar(data: AstroChartData, year: number): Promise<AstroSolar> {
+    return this.post<AstroSolar>('/solar', {
+      data: { chart: data.chart, internal: data.internal, omitted_planets: data.omitted_planets },
+      year,
+    });
   }
 
   async transits(date: string, data: AstroChartData): Promise<AstroTransitReport> {

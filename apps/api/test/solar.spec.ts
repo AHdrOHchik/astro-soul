@@ -1,0 +1,433 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import request from 'supertest';
+import { INIT_DATA_HEADER } from '../src/modules/auth/init-data';
+import { AccessCodesService } from '../src/modules/grants/access-codes.service';
+import { createTestContext, truncateAll, type TestContext } from './test-app';
+import { signInitData } from './init-data-fixture';
+import { FICTIONAL_USER, TEST_BOT_TOKEN } from './test-env';
+import { makeFakeAstro } from './fake-astro';
+import { makeFakeTelegram } from './fake-telegram';
+import { solarForbiddenStub, solarStub } from './fixtures/solar-sections';
+import {
+  SOLAR_SECTIONS,
+  validateSolarSection,
+  type SolarSectionKey,
+} from '../src/modules/solar/solar-validators';
+import { SOLAR_UNKNOWN_TIME_CAVEAT } from '../src/modules/solar/solar-facts';
+import type { LlmProvider, LlmRequest, LlmResponse } from '../src/modules/llm/llm.client';
+import { costRubOf } from '../src/config/llm-models';
+
+/**
+ * Карта года (соляр) на настоящем Postgres — итерация 48.
+ *
+ * Проверяется то, что нельзя проверить на движке: заказ, право, повтор,
+ * идемпотентность и провал. Астрономия (момент возврата, допуск 0.0001°)
+ * проверена в `packages/astro/tests/test_solar.py`: здесь числа приходят из
+ * фикстуры настоящего движка, и второй их реализации в тестах нет.
+ */
+
+const BIRTH = {
+  birth_date: '1994-05-17',
+  birth_time: '14:20',
+  time_precision: 'exact',
+  birth_place: { name: 'Москва', country: 'RU', lat: 55.7558, lon: 37.6173, tz: 'Europe/Moscow' },
+  consent: { accepted: true, version: '2026-11-10' },
+};
+
+const BIRTH_UNKNOWN_TIME = {
+  ...BIRTH,
+  birth_time: null,
+  time_precision: 'unknown',
+};
+
+const USER_ID = 448_200_001;
+const OTHER_USER = 448_200_002;
+
+/** Какой главе принадлежит промпт: по уникальной фразе из правил главы. */
+function sectionOfPrompt(prompt: string): SolarSectionKey {
+  if (prompt.includes('про что этот год')) {
+    return 'year_core';
+  }
+  if (prompt.includes('где в этом году прибавится')) {
+    return 'year_work';
+  }
+  if (prompt.includes('с кем в этом году')) {
+    return 'year_relations';
+  }
+  if (prompt.includes('на что уходит сила')) {
+    return 'year_energy';
+  }
+  return 'year_summary';
+}
+
+let forbidden = false;
+
+class SolarLlm implements LlmProvider {
+  readonly name = 'solar-stub';
+  readonly usage = { promptTokens: 700, completionTokens: 400 };
+
+  complete(input: LlmRequest): Promise<LlmResponse> {
+    const prompt = input.messages.map((message) => message.content).join('\n');
+    const key = sectionOfPrompt(prompt);
+
+    return Promise.resolve({
+      content: forbidden ? solarForbiddenStub(key) : solarStub(key),
+      model: this.name,
+      usage: {
+        ...this.usage,
+        totalTokens: this.usage.promptTokens + this.usage.completionTokens,
+        costRub: costRubOf(this.usage, 0.5),
+      },
+    });
+  }
+}
+
+let ctx: TestContext;
+let codes: AccessCodesService;
+
+function initDataFor(id: number = USER_ID): string {
+  return signInitData({ botToken: TEST_BOT_TOKEN, user: { ...FICTIONAL_USER, id } });
+}
+
+async function buildChart(
+  body: Record<string, unknown> = BIRTH,
+  id: number = USER_ID,
+): Promise<string> {
+  const response = await request(ctx.app.getHttpServer())
+    .post('/api/v1/charts')
+    .set(INIT_DATA_HEADER, initDataFor(id))
+    .send(body)
+    .expect(201);
+
+  return response.body.chart.chart_id as string;
+}
+
+async function userIdOf(id: number = USER_ID): Promise<string> {
+  const row = await ctx.db.queryOne<{ id: string }>(
+    `SELECT id::text AS id FROM users WHERE telegram_id = $1`,
+    [String(id)],
+  );
+
+  return row?.id ?? '';
+}
+
+/** Подарок: право выдано админом, а не куплено — как у кодов и «первых 50». */
+async function giveGrant(id: number = USER_ID): Promise<string> {
+  const userId = await userIdOf(id);
+  const row = await ctx.db.queryOne<{ id: string }>(
+    `INSERT INTO grants (user_id, kind, source) VALUES ($1, 'single_report', 'admin') RETURNING id::text AS id`,
+    [userId],
+  );
+
+  return row?.id ?? '';
+}
+
+function orderSolar(
+  chartId: unknown,
+  key = 'solar-key-1',
+  id: number = USER_ID,
+): request.Test {
+  return request(ctx.app.getHttpServer())
+    .post('/api/v1/solar')
+    .set(INIT_DATA_HEADER, initDataFor(id))
+    .set('Idempotency-Key', key)
+    .send(chartId === undefined ? {} : { chart_id: chartId });
+}
+
+function readSolar(solarId: string, id: number = USER_ID): request.Test {
+  return request(ctx.app.getHttpServer())
+    .get(`/api/v1/solar/${solarId}`)
+    .set(INIT_DATA_HEADER, initDataFor(id));
+}
+
+interface SolarBody {
+  readonly solar_id: string;
+  readonly report_id: string;
+  readonly status: string;
+  readonly sections: readonly { readonly key: string; readonly body_md: string }[];
+  readonly houses_reliable: boolean;
+  readonly caveats: readonly string[];
+  readonly is_paid: boolean;
+  readonly solar_year_start: string;
+  readonly solar_year_end: string;
+}
+
+/** Ждём готовности по `GET`, а не по БД: проверяем маршрут, а не строку. */
+async function waitForSolar(solarId: string): Promise<SolarBody> {
+  for (let attempt = 0; attempt < 400; attempt += 1) {
+    const response = await readSolar(solarId).expect(200);
+    const body = response.body as SolarBody;
+
+    if (body.status !== 'pending') {
+      return body;
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+
+  throw new Error(`карта года ${solarId} не собралась`);
+}
+
+async function grantRow(grantId: string): Promise<{ consumed_at: Date | null; report_id: string | null }> {
+  const row = await ctx.db.queryOne<{ consumed_at: Date | null; report_id: string | null }>(
+    `SELECT consumed_at, report_id::text AS report_id FROM grants WHERE id = $1`,
+    [grantId],
+  );
+
+  return { consumed_at: row?.consumed_at ?? null, report_id: row?.report_id ?? null };
+}
+
+beforeAll(async () => {
+  ctx = await createTestContext({
+    astro: makeFakeAstro(),
+    telegram: makeFakeTelegram(),
+    llm: new SolarLlm(),
+  });
+  codes = ctx.app.get(AccessCodesService);
+});
+
+afterAll(async () => {
+  await ctx.close();
+});
+
+beforeEach(async () => {
+  forbidden = false;
+  await truncateAll(ctx.db);
+});
+
+describe('фикстура и валидаторы', () => {
+  it('подставные главы проходят собственные валидаторы — иначе тест проверял бы не то', () => {
+    for (const key of SOLAR_SECTIONS) {
+      const body = solarStub(key);
+      const check = validateSolarSection(key, body, { housesReliable: true });
+
+      expect(check.failures, `${key}: ${JSON.stringify(check.failures)}`).toEqual([]);
+      expect(check.verdict).toBe('ok');
+    }
+  });
+
+  it('обещание события в тексте валит главу', () => {
+    const check = validateSolarSection('year_core', solarForbiddenStub('year_core'), {
+      housesReliable: true,
+    });
+
+    expect(check.failures.map((failure) => failure.rule)).toContain('promised_event');
+  });
+
+  it('числовой дом при неизвестном времени рождения — провал', () => {
+    // Дом — числом, внутри существущего абзаца: правила абзацев и
+    // предложений тут не при чём, проверяется именно `house_claim`.
+    const withHouse = solarStub('year_core').replace(
+      'Солнце соляра вышло на первый план и делает год собраннее, чем предыдущий, — но требует выбора.',
+      'Солнце соляра стоит в 10-м доме, и это про видимость и про чужие ожидания.',
+    );
+
+    expect(
+      validateSolarSection('year_core', withHouse, { housesReliable: false }).failures.map(
+        (failure) => failure.rule,
+      ),
+    ).toContain('house_claim');
+    expect(
+      validateSolarSection('year_core', withHouse, { housesReliable: true }).failures,
+    ).toEqual([]);
+  });
+});
+
+describe('заказ года', () => {
+  it('без права — 402 report_not_paid и ни одной строки года', async () => {
+    const chartId = await buildChart();
+
+    const response = await orderSolar(chartId).expect(402);
+
+    expect(response.body.details?.reason).toBe('report_not_paid');
+    const rows = await ctx.db.query<{ count: string }>(`SELECT count(*)::text AS count FROM solar_returns`);
+    expect(rows[0]?.count).toBe('0');
+  });
+
+  it('с правом — 202, пять глав, право израсходовано ровно один раз', async () => {
+    const chartId = await buildChart();
+    const grantId = await giveGrant();
+
+    const accepted = await orderSolar(chartId).expect(202);
+    const body = await waitForSolar(accepted.body.solar_id as string);
+
+    expect(body.status).toBe('ready');
+    expect(body.is_paid).toBe(true);
+    expect(body.sections.map((section) => section.key)).toEqual([...SOLAR_SECTIONS]);
+    // Обещанных событий нет — иначе валидатор не пропустил бы текст.
+    expect(body.sections.every((section) => section.body_md.length > 0)).toBe(true);
+
+    const grant = await grantRow(grantId);
+    expect(grant.report_id).toBe(body.report_id);
+    expect(grant.consumed_at).not.toBeNull();
+  });
+
+  it('повтор того же года другим ключом — 422 solar_already_exists, второго текста нет', async () => {
+    const chartId = await buildChart();
+    await giveGrant();
+    const accepted = await orderSolar(chartId, 'solar-key-1').expect(202);
+    await waitForSolar(accepted.body.solar_id as string);
+
+    const repeat = await orderSolar(chartId, 'solar-key-2').expect(422);
+
+    expect(repeat.body.details?.reason).toBe('solar_already_exists');
+    expect(repeat.body.details?.report_id).toBe(accepted.body.report_id);
+
+    const reports = await ctx.db.query<{ count: string }>(
+      `SELECT count(*)::text AS count FROM reports WHERE kind = 'solar'`,
+    );
+    expect(reports[0]?.count).toBe('1');
+  });
+
+  it('тот же Idempotency-Key возвращает тот же заказ', async () => {
+    const chartId = await buildChart();
+    await giveGrant();
+
+    const first = await orderSolar(chartId, 'same-key').expect(202);
+    const second = await orderSolar(chartId, 'same-key').expect(202);
+
+    expect(second.body.report_id).toBe(first.body.report_id);
+  });
+
+  it('без chart_id — 422 chart_required, на чужую карту — 422 chart_not_found', async () => {
+    const missing = await orderSolar(undefined).expect(422);
+    expect(missing.body.details?.reason).toBe('chart_required');
+
+    const chartId = await buildChart();
+    // Второй человек существует в базе (своя карта) — иначе «чужая карта»
+    // проверялась бы на пользователе, которого нет.
+    await buildChart(BIRTH, OTHER_USER);
+    await giveGrant(OTHER_USER);
+
+    const foreign = await orderSolar(chartId, 'foreign-key', OTHER_USER).expect(422);
+    expect(foreign.body.details?.reason).toBe('chart_not_found');
+  });
+
+  it('два одновременных заказа в одном году — один год, второй получает 422', async () => {
+    // Право «всё включено», а не подарок: подарок закрыл бы гонку занятием
+    // права, и тогда проверялся бы не индекс `reports_solar_year_uniq`.
+    const code = await codes.create({ kind: 'all_access', days: 7, maxActivations: 3 });
+    await request(ctx.app.getHttpServer())
+      .post('/api/v1/charts')
+      .set(INIT_DATA_HEADER, initDataFor(USER_ID))
+      .send(BIRTH)
+      .expect(201);
+    await request(ctx.app.getHttpServer())
+      .post('/api/v1/me/activate-code')
+      .set(INIT_DATA_HEADER, initDataFor(USER_ID))
+      .send({ code: code.code })
+      .expect(200);
+    const chart = await ctx.db.queryOne<{ id: string }>(
+      `SELECT id::text AS id FROM charts WHERE user_id = (SELECT id FROM users WHERE telegram_id = $1)`,
+      [String(USER_ID)],
+    );
+
+    const [first, second] = await Promise.all([
+      orderSolar(chart?.id, 'race-key-1'),
+      orderSolar(chart?.id, 'race-key-2'),
+    ]);
+
+    expect([first.status, second.status].sort()).toEqual([202, 422]);
+    const rejected = first.status === 422 ? first : second;
+    expect(rejected.body.details?.reason).toBe('solar_already_exists');
+
+    const reports = await ctx.db.query<{ count: string }>(
+      `SELECT count(*)::text AS count FROM reports WHERE kind = 'solar'`,
+    );
+    expect(reports[0]?.count).toBe('1');
+  });
+
+  it('чужой год не читается: 404 solar_not_found', async () => {
+    const chartId = await buildChart();
+    await giveGrant();
+    const accepted = await orderSolar(chartId).expect(202);
+
+    await readSolar(accepted.body.solar_id as string, OTHER_USER).expect(404);
+  });
+});
+
+describe('соляр как расчёт', () => {
+  it('одна строка на карту и год, долготы сходятся с натальной картой', async () => {
+    const chartId = await buildChart();
+    await giveGrant();
+    const accepted = await orderSolar(chartId).expect(202);
+    const body = await waitForSolar(accepted.body.solar_id as string);
+
+    const rows = await ctx.db.query<{
+      natal_sun_longitude: string;
+      return_sun_longitude: string;
+      solar_year_start: Date;
+      solar_year_end: Date;
+      houses_reliable: boolean;
+      place_label: string;
+    }>(
+      `SELECT natal_sun_longitude::text AS natal_sun_longitude,
+              return_sun_longitude::text AS return_sun_longitude,
+              solar_year_start, solar_year_end, houses_reliable, place_label
+         FROM solar_returns`,
+    );
+
+    expect(rows).toHaveLength(1);
+    const row = rows[0]!;
+    // Натальная долгота — из сохранённой карты, а не пересчитанная заново.
+    const natal = await ctx.db.queryOne<{ sun: number }>(
+      `SELECT (data::jsonb #>> '{internal,planets,0,longitude}')::float8 AS sun FROM charts WHERE id = $1`,
+      [chartId],
+    );
+    expect(Number(row.natal_sun_longitude)).toBeCloseTo(Number(natal?.sun), 4);
+    expect(Number(row.return_sun_longitude)).toBeCloseTo(Number(row.natal_sun_longitude), 3);
+    expect(row.solar_year_end.getTime()).toBeGreaterThan(row.solar_year_start.getTime());
+    expect(row.houses_reliable).toBe(true);
+    expect(row.place_label).toBe('Москва, RU');
+
+    expect(body.solar_year_start).not.toBe('');
+  });
+
+  it('время рождения неизвестно — дома помечены ненадёжными, оговорка в итоге и в ответе', async () => {
+    const chartId = await buildChart(BIRTH_UNKNOWN_TIME);
+    await giveGrant();
+
+    const accepted = await orderSolar(chartId).expect(202);
+    const body = await waitForSolar(accepted.body.solar_id as string);
+
+    expect(body.status).toBe('ready');
+    expect(body.houses_reliable).toBe(false);
+    expect(body.caveats).toContain(SOLAR_UNKNOWN_TIME_CAVEAT);
+
+    const summary = body.sections.find((section) => section.key === 'year_summary');
+    // Оговорку пишет сервис, а не модель: она обязана быть в тексте всегда.
+    expect(summary?.body_md).toContain(SOLAR_UNKNOWN_TIME_CAVEAT);
+  });
+});
+
+describe('провал генерации', () => {
+  it('`failed` в GET, право вернулось, повтор собирает год бесплатно', async () => {
+    const chartId = await buildChart();
+    const grantId = await giveGrant();
+
+    forbidden = true;
+    const accepted = await orderSolar(chartId, 'fail-key').expect(202);
+    const failed = await waitForSolar(accepted.body.solar_id as string);
+
+    expect(failed.status).toBe('failed');
+    // `failed` — это 200 с машинным статусом, а не ошибка запроса.
+    const grant = await grantRow(grantId);
+    expect(grant.consumed_at).toBeNull();
+    expect(grant.report_id).toBeNull();
+
+    // Повтор после провала — не «уже есть»: год пересобирается, право то же.
+    forbidden = false;
+    const retry = await orderSolar(chartId, 'fail-key-2').expect(202);
+    const ready = await waitForSolar(retry.body.solar_id as string);
+
+    expect(ready.status).toBe('ready');
+    expect(ready.is_paid).toBe(true);
+    expect((await grantRow(grantId)).consumed_at).not.toBeNull();
+
+    const rows = await ctx.db.query<{ count: string }>(
+      `SELECT count(*)::text AS count FROM solar_returns`,
+    );
+    // Повтор не создал второй год: тот же солярный год — одна строка.
+    expect(rows[0]?.count).toBe('1');
+  });
+});
