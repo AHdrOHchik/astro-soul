@@ -45,9 +45,22 @@ describe('GHCR: имена образов в нижнем регистре на 
     const deploy = read('scripts/deploy/remote-release.sh');
 
     expect(deploy).toContain('OWNER="${OWNER_RAW,,}"');
-    // Ссылки собираются уже из нормализованного значения.
-    expect(deploy).toContain('api_ref="ghcr.io/${OWNER}/astro-soul-api:${TAG}"');
-    expect(deploy).toContain('web_ref="ghcr.io/${OWNER}/astro-soul-web:${TAG}"');
+    // Каждая ссылка на GHCR собирается из **нормализованного** владельца:
+    // `${OWNER}` (после `${OWNER_RAW,,}`) или `${owner_lc}` (тот же приём через
+    // `tr`, появился вместе с предварительным скачиванием образов). Сырое
+    // значение в имени образа вернуло бы заглавные буквы — и «invalid reference
+    // format» на `docker pull`.
+    // Исполняемые присваивания ссылок — единственное место, где имя образа
+    // попадает в `docker pull`. Комментарии выше намеренно показывают «как было»
+    // (`ghcr.io/AHdrOHchik/…`), поэтому проверяются именно `*_ref="…"`.
+    const refs = [...deploy.matchAll(/(?:api|web|admin)_ref="([^"]+)"/gu)].map((match) => match[1] ?? '');
+
+    expect(refs.length).toBeGreaterThanOrEqual(2);
+
+    for (const ref of refs) {
+      expect(ref).toMatch(/^ghcr\.io\/\$(?:\{OWNER\}|\{owner_lc\})\/astro-soul-(?:api|web|admin):\$\{TAG\}$/u);
+    }
+
     // Сырое значение используется ровно один раз — в присваивании.
     expect(deploy.match(/\$\{OWNER_RAW/gu)?.length ?? 0).toBe(1);
   });

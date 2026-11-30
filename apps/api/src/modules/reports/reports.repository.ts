@@ -1,4 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
+import type { PoolClient } from 'pg';
 import type { Chart } from '@astro-soul/shared';
 import { DbService } from '../../db/db.service';
 import { validationStreak, type ReportHistoryRow } from './breaker';
@@ -154,47 +155,61 @@ export class ReportsRepository {
    * линия обороны: три тапа по кнопке приходят одновременно, и проигравший
    * гонку получает уже созданный разбор, а не второй.
    */
-  async create(input: {
-    readonly chartId: string;
-    readonly userId: string;
-    readonly kind: string;
-    readonly idempotencyKey: string;
-    readonly chartHash: string;
-    readonly model: string;
-    readonly promptVersion: string;
-    readonly structureVersion: string;
-    /** Версия блока `chart_facts` в промпте (v1.1 — полная карта, v1.2 — отбор). */
-    readonly chartFactsVersion: string;
-  }): Promise<ReportRow> {
-    const inserted = await this.db.queryOne<ReportRow>(
-      `INSERT INTO reports
+  async create(
+    input: {
+      readonly chartId: string;
+      readonly userId: string;
+      readonly kind: string;
+      readonly idempotencyKey: string;
+      readonly chartHash: string;
+      readonly model: string;
+      readonly promptVersion: string;
+      readonly structureVersion: string;
+      /** Версия блока `chart_facts` в промпте (v1.1 — полная карта, v1.2 — отбор). */
+      readonly chartFactsVersion: string;
+    },
+    /**
+     * Транзакция вызывающего (итерация 47). Нужна заказу: строка разбора и
+     * занятие одноразового права обязаны коммититься вместе, иначе «право
+     * занято, а разбора нет» или наоборот.
+     */
+    client?: PoolClient,
+  ): Promise<{ readonly row: ReportRow; readonly inserted: boolean }> {
+    const sql = `INSERT INTO reports
          (chart_id, user_id, kind, status, idempotency_key, chart_hash, model, prompt_version,
           report_structure_version, chart_facts_version)
        VALUES ($1, $2, $3::report_kind, 'queued', $4, $5, $6, $7, $8, $9)
        ON CONFLICT (user_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
-       RETURNING ${COLUMNS}`,
-      [
-        input.chartId,
-        input.userId,
-        input.kind,
-        input.idempotencyKey,
-        input.chartHash,
-        input.model,
-        input.promptVersion,
-        input.structureVersion,
-        input.chartFactsVersion,
-      ],
-    );
+       RETURNING ${COLUMNS}`;
+
+    const params = [
+      input.chartId,
+      input.userId,
+      input.kind,
+      input.idempotencyKey,
+      input.chartHash,
+      input.model,
+      input.promptVersion,
+      input.structureVersion,
+      input.chartFactsVersion,
+    ];
+
+    const inserted =
+      client === undefined
+        ? await this.db.queryOne<ReportRow>(sql, params)
+        : ((await client.query<ReportRow>(sql, params)).rows[0] ?? null);
 
     if (inserted !== null) {
-      return inserted;
+      return { row: inserted, inserted: true };
     }
 
     const existing = await this.findByIdempotencyKey(input.userId, input.idempotencyKey);
     if (existing === null) {
       throw new Error('reports: конфликт ключа идемпотентности без второй строки');
     }
-    return existing;
+    // `inserted: false` — строку создал кто-то другой (тот же ключ
+    // идемпотентности). Право занимать нельзя: разбор не наш.
+    return { row: existing, inserted: false };
   }
 
   async start(id: string): Promise<void> {

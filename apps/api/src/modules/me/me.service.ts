@@ -74,7 +74,54 @@ export class MeService {
     return row?.id ?? null;
   }
 
-  async getMe(auth: VerifiedInitData, options: { readonly start?: string } = {}): Promise<Me> {
+  /**
+   * Карта, о которой спрашивают `GET /me?chart_id=…` (1.6.20, итерация 47).
+   *
+   * Зачем. `Me.report_access` считался для **последней** карты человека, а
+   * `POST /billing/invoice` и заказ разбора спрашивают про ту карту, на экране
+   * которой человек стоит. Пока карта одна, это одно и то же. Как только их
+   * две, двери расходятся — и это не гипотеза: продакшн-лог владельца
+   * `invoice_refused_already_owned chart_id=21502fa5…` при `/me`, который
+   * отвечал «доступа нет». Сценарий воспроизведён тестом: разбор куплен на
+   * карту A, потом построена карта B (`/me` смотрит на B — «нет доступа»),
+   * покупка на A — `422 report_already_owned`.
+   *
+   * `chart_id` не «переключает» `Me.chart_id`: контракт 1.6.19 описывает его
+   * как карту, к которой ведёт кнопка «моя карта». Меняется только то, о какой
+   * карте посчитан `report_access`.
+   *
+   * Чужая карта — тот же `422 chart_not_found`, что и в биллинге: клиенту не
+   * нужно различать «нет такой» и «не твоя» (иначе по ответу видно чужие id).
+   */
+  private async accessChartOf(raw: string, userId: string): Promise<string> {
+    const chartId = raw.trim();
+
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(chartId)) {
+      throw invalidFields(
+        [{ field: 'chart_id', message: 'Карта не найдена' }],
+        { reason: 'chart_not_found' },
+      );
+    }
+
+    const own = await this.db.queryOne<{ one: number }>(
+      `SELECT 1 AS one FROM charts WHERE id = $1 AND user_id = $2`,
+      [chartId, userId],
+    );
+
+    if (own === null) {
+      throw invalidFields(
+        [{ field: 'chart_id', message: 'Карта не найдена' }],
+        { reason: 'chart_not_found' },
+      );
+    }
+
+    return chartId;
+  }
+
+  async getMe(
+    auth: VerifiedInitData,
+    options: { readonly start?: string; readonly chartId?: string } = {},
+  ): Promise<Me> {
     const { userId, isNew } = await this.users.ensureUser({
       telegramUserId: auth.telegramUserId,
       languageCode: auth.user.language_code,
@@ -100,10 +147,15 @@ export class MeService {
     ]);
 
     // Право на разбор — тем же решением, что принимает заказ и биллинг
-    // (1.6.19). Чарт передаём тот, который `/me` сам отдаёт в `chart_id`:
-    // иначе клиент увидел бы `purchased` для карты, о которой не знает.
+    // (1.6.19). Без параметра — карта, которую `/me` отдаёт в `chart_id`
+    // (последняя): иначе клиент увидел бы `purchased` для карты, о которой не
+    // знает. С `?chart_id=` — именно эта карта: на ней стоит человек, и про неё
+    // же спросит биллинг (1.6.20).
+    const requestedChartId =
+      options.chartId === undefined ? null : await this.accessChartOf(options.chartId, userId);
+
     const reportAccess = await this.access.reportAccess(userId, {
-      chartId: profileState.chartId ?? undefined,
+      chartId: requestedChartId ?? profileState.chartId ?? undefined,
     });
 
     // Местные сутки карты — та же шкала, что у квоты «спроси карту»

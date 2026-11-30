@@ -4,6 +4,7 @@ import type { Chart } from '@astro-soul/shared';
 import { ApiError, notFound } from '../../common/api-error';
 import { JsonLogger } from '../../common/logger';
 import { APP_ENV } from '../../config/env.module';
+import { DbService } from '../../db/db.service';
 import type { AppEnv } from '../../config/env';
 import type { VerifiedInitData } from '../auth/init-data';
 import { AccessService } from '../entitlements/access.service';
@@ -61,6 +62,18 @@ import {
 } from './validators';
 
 const ALL_SECTIONS: readonly SectionKey[] = [...CONTENT_SECTIONS, 'summary'];
+
+/**
+ * Право на разбор занял другой заказ между проверкой доступа и транзакцией
+ * (итерация 47). Внутренний сигнал отката, наружу не выходит: заказ отвечает
+ * `402 report_grant_settled`, а не 500.
+ */
+class GrantAlreadyTaken extends Error {
+  constructor() {
+    super('report_grant_already_taken');
+    this.name = 'GrantAlreadyTaken';
+  }
+}
 
 /**
  * Итог одной главы (итерация 18).
@@ -252,6 +265,7 @@ export class ReportsService {
     @Inject(ReportsRepository) private readonly repo: ReportsRepository,
     @Inject(EntitlementsService) private readonly entitlements: EntitlementsService,
     @Inject(AccessService) private readonly access: AccessService,
+    @Inject(DbService) private readonly db: DbService,
     @Inject(UsersRepository) private readonly users: UsersRepository,
     @Inject(FileStorageService) private readonly storage: FileStorageService,
     @Inject(LLM_PROVIDER) private readonly llm: LlmProvider,
@@ -301,9 +315,20 @@ export class ReportsService {
     //   • одноразовое право **не списывается здесь** (1.6.17): расход — на
     //     `ready`, иначе провал генерации сжигал подаренное право.
     if (!access.available) {
+      // Причина отказа — часть контракта (1.6.20): «права никогда не было» и
+      // «право уже потрачено» лечатся по-разному (активировать код или
+      // купить), и клиенту не нужно угадывать по тексту сообщения.
+      const settled = await this.access.hasSettledReportGrant(userId);
+
+      // Тело ответа: у `report_not_paid` `details` по-прежнему нет (контракт
+      // 1.6.18 обещает только статус и `code`), а у нового `report_grant_settled`
+      // причина есть — иначе «право потрачено» и «права не было» не различить.
       throw new ApiError('PAYMENT_REQUIRED', 402, {
-        message: 'Полный разбор — отдельная покупка. Оформи её на экране разбора',
-        reason: 'report_not_paid',
+        message: settled
+          ? 'Бесплатный разбор уже использован. Полный разбор — отдельная покупка'
+          : 'Полный разбор — отдельная покупка. Оформи её на экране разбора',
+        reason: settled ? 'report_grant_settled' : 'report_not_paid',
+        ...(settled ? { details: { reason: 'report_grant_settled' } } : {}),
       });
     }
 
@@ -330,17 +355,78 @@ export class ReportsService {
     }
 
     const facts = this.factsFor(chart.data.chart);
-    const report = await this.repo.create({
-      chartId: chart.id,
-      userId,
-      kind: 'report',
-      idempotencyKey,
-      chartHash: createHash('sha256').update(facts).digest('hex'),
-      model: this.llm.name,
-      promptVersion: PROMPT_VERSION,
-      structureVersion: STRUCTURE_VERSION,
-      chartFactsVersion: CHART_FACTS_VERSION,
-    });
+
+    // Заказ и занятие одноразового права — **одна** транзакция (1.6.20).
+    //
+    // Что было до итерации 47: право списывалось только на `ready`, то есть
+    // заказ его не занимал, и два одновременных запроса по одному подарку
+    // проходили оба — модель собирала два текста, второй расход ничего не
+    // находил (`report_grant_missing`), а текст всё равно отдавался. Одно право
+    // = два бесплатных разбора.
+    let report: ReportRow;
+
+    try {
+      report = await this.db.withTransaction(async (client) => {
+        const created = await this.repo.create(
+          {
+            chartId: chart.id,
+            userId,
+            kind: 'report',
+            idempotencyKey,
+            chartHash: createHash('sha256').update(facts).digest('hex'),
+            model: this.llm.name,
+            promptVersion: PROMPT_VERSION,
+            structureVersion: STRUCTURE_VERSION,
+            chartFactsVersion: CHART_FACTS_VERSION,
+          },
+          client,
+        );
+
+        // Строку создал не этот запрос (тот же `Idempotency-Key` пришёл
+        // дважды) — право под неё уже занято или не нужно.
+        if (!created.inserted) {
+          return created.row;
+        }
+
+        if (access.source !== 'single_report') {
+          return created.row;
+        }
+
+        const claimed = await this.access.claimReportGrant(client, userId, created.row.id);
+
+        // Право занял кто-то другой между проверкой и заказом: откатываем
+        // строку разбора, чтобы не запускать вторую генерацию впустую.
+        if (!claimed) {
+          throw new GrantAlreadyTaken();
+        }
+
+        return created.row;
+      });
+    } catch (error) {
+      if (!(error instanceof GrantAlreadyTaken)) {
+        throw error;
+      }
+
+      // Тот же график мог успеть создать разбор (двойной тап) — тогда правильный
+      // ответ «вот твой разбор», а не отказ: человек ничего не нарушил.
+      const inFlight = await this.repo.latestForChart(chart.id, 'report');
+
+      if (inFlight !== null && inFlight.status !== 'failed' && inFlight.status !== 'refunded') {
+        return this.view(inFlight, true);
+      }
+
+      this.logger.warn('report_grant_taken', {
+        user_id: userId,
+        chart_id: chart.id,
+        note: 'право уже занято другим разбором — вторая генерация не запускается',
+      });
+
+      throw new ApiError('PAYMENT_REQUIRED', 402, {
+        message: 'Бесплатный разбор уже использован. Полный разбор — отдельная покупка',
+        reason: 'report_grant_settled',
+        details: { reason: 'report_grant_settled' },
+      });
+    }
 
     this.logger.info('report_queued', {
       report_id: report.id,
@@ -705,47 +791,43 @@ export class ReportsService {
       await this.repo.fail(reportId, code);
       // Отметки о главах остаются в `reports.section_status`: видно, где встали.
       await this.repo.saveDiagnostics(reportId, sectionStatus, validation, normalization);
+
+      // Право вернулось человеку (обещание 1.6.17: «право на разбор, а не на
+      // попытку»). С итерации 47 оно было **занято** на заказе, и без возврата
+      // провал генерации съел бы подарок — ровно то, от чего уходили в 1.6.17.
+      // Ошибка возврата не должна превращать провал в другой провал.
+      try {
+        const released = await this.access.releaseReportGrant(reportId);
+
+        if (released) {
+          this.logger.info('report_grant_released', { report_id: reportId, code });
+        }
+      } catch (releaseError) {
+        this.logger.error('report_grant_release_failed', {
+          report_id: reportId,
+          error: releaseError instanceof Error ? releaseError.message : String(releaseError),
+        });
+      }
     }
   }
 
   /**
-   * Расход одноразового права на разбор — на `ready` (1.6.17, исправлен в 1.6.18).
+   * Погашение занятого права на `ready` (1.6.17, переписано в 1.6.20).
    *
-   * Кому списывать: только если разбор **не оплачен по карте** и у человека нет
-   * действующего «всё включено». Подписка сюда не входит: она разбор не
-   * включает (`fullReport` у неё `false`), поэтому подписчик с подарком получает
-   * разбор именно за подарок, и право обязано израсходоваться.
+   * Кому списывать, решает **не** этот метод: право занимается на заказе
+   * (`claimReportGrant`), и здесь остаётся только превратить заявку в расход.
+   * Поэтому нет ни проверки `fullReport`, ни «а вдруг есть подписка» — все эти
+   * условия уже учтены там, где заявка ставилась, и повторять их значит заводить
+   * вторую реализацию решения, которое обязано быть одно (дефект round44).
    *
-   * Что если права не осталось (два одновременных заказа на разных картах с
-   * одним правом): разбор всё равно остаётся `ready` — текст уже собран, и
-   * отбирать его хуже, чем признать в логе (`report_grant_missing`). Цена такой
-   * гонки — один бесплатный разбор, цена обратного решения — сгоревшее право у
-   * человека, который ничего не нарушил.
+   * `false` в ответе — «этот разбор право не занимал»: он оплачен деньгами или
+   * собран до итерации 47. Это нормальный случай, а не ошибка.
    */
   private async settleGrantFor(report: ReportRow): Promise<void> {
     try {
-      if (await this.access.reportPaidFor(report.user_id, report.chart_id)) {
-        return;
-      }
+      const settled = await this.access.settleReportGrant(report.id, report.user_id, report.chart_id);
 
-      // Двойное право не дублирует списание: пока действует «всё включено»,
-      // подаренный разбор остаётся на будущее и не сгорает.
-      const grants = await this.entitlements.getGrantEntitlements(report.user_id);
-
-      if (grants.allAccessUntil !== null) {
-        return;
-      }
-
-      // Раньше здесь стояла проверка `getEntitlements().fullReport`. Она была
-      // **всегда истинной** к этому моменту: `fullReport` включает «есть готовый
-      // разбор», а строка `ready` записывается прямо перед этим вызовом. То есть
-      // одноразовое право не списывалось никогда — и человек с подарком мог
-      // заказывать разборы бесконечно. Тест этого не замечал: он ждал расхода
-      // и проверял `consumed_at`, не убедившись, что строка вообще найдена
-      // (`undefined`, а не `null`, проходил мимо `not.toBeNull`).
-      const consumed = await this.access.consumeSingleReport(report.user_id, report.chart_id);
-
-      if (consumed) {
+      if (settled) {
         this.logger.info('report_grant_consumed', {
           report_id: report.id,
           chart_id: report.chart_id,
@@ -753,10 +835,10 @@ export class ReportsService {
         return;
       }
 
-      this.logger.warn('report_grant_missing', {
+      this.logger.info('report_grant_not_claimed', {
         report_id: report.id,
         chart_id: report.chart_id,
-        note: 'разбор готов, но одноразового права уже нет — текст отдан',
+        note: 'разбор не занимал право — платить за него было нечем или он оплачен',
       });
     } catch (error) {
       this.logger.error('report_grant_settle_failed', {

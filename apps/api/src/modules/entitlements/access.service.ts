@@ -1,4 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
+import type { PoolClient } from 'pg';
 import type { GrantKind } from '@astro-soul/shared';
 import { DbService } from '../../db/db.service';
 import { GrantsRepository } from '../grants/grants.repository';
@@ -197,6 +198,16 @@ export class AccessService {
       if (await this.reportPaidFor(userId, chartId)) {
         return { available: true, source: 'purchased', expiresAt: null, chartId };
       }
+
+      // 1b. Разбор по этой карте уже заказан и ещё собирается (1.6.20).
+      //     Право под него **занято** (`grants.report_id`) и в `singleReports`
+      //     его уже нет, но человеку разбор принадлежит: показать «купи» на
+      //     собственный заказ — тот же дефект, что и «нет доступа при активном
+      //     гранте», только на минуту раньше.
+      const claimed = await this.grants.claimedForChart(userId, chartId);
+      if (claimed !== null) {
+        return { available: true, source: 'single_report', expiresAt: null, chartId };
+      }
     } else if ((await this.entitlements.fullReportChartId(userId)) !== null) {
       return { available: true, source: 'purchased', expiresAt: null, chartId: null };
     }
@@ -253,26 +264,68 @@ export class AccessService {
   }
 
   /**
-   * Списать одноразовое право на разбор (1.6.17).
+   * Занять одноразовое право под конкретный разбор (1.6.20, итерация 47).
    *
-   * Отдельный метод, а не `hasAccess('report', {consume: true})`, потому что
-   * расход теперь происходит **на `ready`**, а не на заказе (см.
-   * `ReportsService`): проверка доступа к моменту генерации уже прошла, и
-   * списывать право должен тот, кто довёл разбор до текста. Иначе провал
-   * генерации сжигал подаренное право — а обещание было «право на разбор», не
-   * «право на попытку».
+   * Зачем отдельный шаг. До итерации 47 право списывалось только на `ready`,
+   * а заказ его не занимал: два одновременных `POST /reports` по одному подарку
+   * проходили **оба**, модель собирала два текста, и человек получал два
+   * разбора за одно право (второй расход уже ничего не находил — в лог шло
+   * `report_grant_missing`, текст отдавался). Воспроизведено тестом.
    *
-   * `chartId` нужен, чтобы материализовать `entitlements` строку: по ней потом
-   * работает проверка PDF и `is_paid` (та же логика, что была у `consume`).
+   * Почему не списание сразу. Обещание 1.6.17 — «право на разбор, а не на
+   * попытку»: провал генерации не должен сжигать подарок. Поэтому заказ только
+   * ставит `grants.report_id`, а `consumed_at` появляется на `ready`
+   * (`settleReportGrant`), и провал возвращает право (`releaseReportGrant`).
+   *
+   * `client` обязателен: заявка и строка разбора — одна транзакция, иначе
+   * «заняли право, а разбор не создался» или наоборот.
    */
-  async consumeSingleReport(userId: string, chartId: string | undefined): Promise<boolean> {
-    const rights = await this.entitlements.getGrantEntitlements(userId);
+  async claimReportGrant(client: PoolClient, userId: string, reportId: string): Promise<boolean> {
+    const row = await this.grants.claimForReport(client, userId, reportId);
+    return row !== null;
+  }
 
-    if (rights.singleReports === 0) {
-      return false;
-    }
+  /**
+   * Погасить занятое право, когда текст собран (1.6.20).
+   *
+   * `entitlements`-строка материализуется здесь же (та же транзакция): по ней
+   * работают проверка PDF и `is_paid`. Разбор, который право не занимал
+   * (оплачен деньгами или собран до итерации 47), ничего не гасит — `false`.
+   */
+  async settleReportGrant(reportId: string, userId: string, chartId: string | null): Promise<boolean> {
+    return this.db.withTransaction(async (client) => {
+      const row = await this.grants.settleClaimed(client, reportId);
 
-    return this.consume(userId, 'single_report', chartId);
+      if (row === null) {
+        return false;
+      }
+
+      if (chartId !== null) {
+        await client.query(
+          `INSERT INTO entitlements (user_id, kind, chart_id, status)
+           VALUES ($1, 'report', $2, 'active')`,
+          [userId, chartId],
+        );
+      }
+
+      return true;
+    });
+  }
+
+  /** Вернуть занятое право после провала генерации. `false` — возвращать нечего. */
+  async releaseReportGrant(reportId: string): Promise<boolean> {
+    return this.grants.releaseClaim(reportId);
+  }
+
+  /**
+   * Есть ли у человека **погашенное** право на разбор.
+   *
+   * Нужно, чтобы отказ в заказе называл причину: «право уже потрачено» и
+   * «разбора никогда не было» лечатся по-разному (первое — купить, второе —
+   * активировать код), и клиент не должен угадывать по тексту.
+   */
+  async hasSettledReportGrant(userId: string): Promise<boolean> {
+    return this.grants.hasSettledSingleReport(userId);
   }
 
   /**
