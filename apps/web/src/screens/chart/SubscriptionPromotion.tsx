@@ -1,19 +1,14 @@
 import { Button, Skeleton, SkeletonGroup } from '@astro-soul/ui';
-import { useEffect, useState } from 'react';
-import type { Api, PlanOffer } from '../../api';
+import type { Api } from '../../api';
+import { usePlans } from '../../hooks/usePlans';
 import styles from './SubscriptionPromotion.module.css';
 import { copy30 } from '../../i18n/round30';
 
+/** The price of a subscription, read from the one catalogue hook: a cancelled answer is not «no subscription». */
 export function SubscriptionPromotion({ api, onOpen }: { api: Pick<Api, 'getPlans'>; onOpen: () => void }) {
-  const [offer, setOffer] = useState<PlanOffer | null>(null);
-  const [loading, setLoading] = useState(true);
-  useEffect(() => {
-    const controller = new AbortController();
-    api.getPlans(controller.signal).then((plans) => {
-      if (!controller.signal.aborted) setOffer(plans.find((plan) => plan.kind === 'subscription') ?? null);
-    }).catch(() => { if (!controller.signal.aborted) setOffer(null); }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
-    return () => { controller.abort(); };
-  }, [api]);
+  const catalogue = usePlans(api);
+  const offer = catalogue.plans?.find((plan) => plan.kind === 'subscription') ?? null;
+  const loading = catalogue.plans === null && catalogue.loading;
   if (loading) return <SkeletonGroup label={copy30.map.loading}><Skeleton/><Skeleton/></SkeletonGroup>;
   if (offer === null) return null;
   return <section className={styles.card}>

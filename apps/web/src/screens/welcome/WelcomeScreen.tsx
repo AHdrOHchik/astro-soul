@@ -1,8 +1,8 @@
 import { Button, GearIcon, Screen, ScreenHeading } from '@astro-soul/ui';
-import { useCallback, useId } from 'react';
+import { useId } from 'react';
 import type { Api } from '../../api';
 import { Stars } from '../../components/Stars';
-import { useRequest } from '../../hooks/useRequest';
+import { usePlans } from '../../hooks/usePlans';
 import { REPORT_PLAN } from '../../lib/plans';
 import { ru } from '../../i18n/ru';
 import { Emblem } from './Emblem';
@@ -26,11 +26,9 @@ export interface WelcomeScreenProps {
  */
 export function WelcomeScreen({ api, onStart, onOpenTerms, onOpenSettings }: WelcomeScreenProps) {
   const titleId = useId();
-  const load = useCallback((signal: AbortSignal) => api.getPlans(signal), [api]);
-  const catalogue = useRequest(load);
-  const report = catalogue.status === 'ready'
-    ? catalogue.data.find((plan) => !plan.test && plan.kind === 'one_off' && plan.plan_code === REPORT_PLAN)
-    : undefined;
+  const catalogue = usePlans(api);
+  // No price until the server names one: a failed or cancelled answer leaves the sentence without it.
+  const report = catalogue.plans?.find((plan) => !plan.test && plan.kind === 'one_off' && plan.plan_code === REPORT_PLAN);
   return (
     <Screen
       labelledBy={titleId}
