@@ -135,9 +135,7 @@ def _check_longitude(natal_sun_longitude: float) -> float:
     """
     # Строка «83.97» — это не число из БД, а чей-то JSON-костыль: принимать её
     # значит разрешить вторую форму входа, которую никто не проверяет.
-    if isinstance(natal_sun_longitude, bool) or not isinstance(
-        natal_sun_longitude, (int, float)
-    ):
+    if isinstance(natal_sun_longitude, bool) or not isinstance(natal_sun_longitude, int | float):
         raise SolarError(f"натальная долгота не число: {natal_sun_longitude!r}")
 
     value = float(natal_sun_longitude)
