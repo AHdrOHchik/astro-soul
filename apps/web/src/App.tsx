@@ -331,6 +331,22 @@ interface ShownCharts {
 }
 
 /**
+ * The app shell: the screen on top, the four tabs under it, in one grid column.
+ *
+ * The nav lives here and only here, so no route, modal or overlay can take it away: a screen cannot
+ * forget to draw it, and a state that forgets to restore it cannot exist (round 48 — the panel used to
+ * be drawn inside route branches, and a few routes had none of their own).
+ */
+function AppFrame({ active, onSelect, children }: { active: MainTab; onSelect: (tab: MainTab) => void; children: ReactNode }) {
+  return (
+    <div className="tabbed">
+      {children}
+      <BottomTabs active={active} onSelect={onSelect} />
+    </div>
+  );
+}
+
+/**
  * The screens as an in-memory stack. No router: Telegram owns the URL (launch
  * parameters live in the hash) and birth data must not end up in it.
  */
@@ -589,7 +605,6 @@ function Screens({
     const mapHome = shownCharts.built !== null ? 'current' : home;
     setStack([tab === 'cabinet' ? 'settings' : tab === 'map' ? mapHome : tab]);
   };
-  const withTabs = (screen: ReactNode) => <div className="tabbed">{screen}<BottomTabs active={mainTab} onSelect={selectMainTab}/></div>;
   // A subscription is offered where this build sells them and the user has none.
   const canSubscribe = subscriptions && !me.entitlements.is_active;
   const openSubscriptions = () => {
@@ -656,7 +671,7 @@ function Screens({
   if (route === 'current' || (route === 'chart' && request !== null)) {
     const cached = route === 'current' ? shownCharts.current : shownCharts.built?.request === request ? shownCharts.built.result : null;
     return (
-      <div className={route === 'current' ? 'tabbed' : undefined}>
+      <AppFrame active={mainTab} onSelect={selectMainTab}>
       <ChartScreen
         // A screen of its own per chart: the one from the server and the one from the form share nothing,
         // and neither does the screen of a chart the server turned out not to have.
@@ -710,8 +725,7 @@ function Screens({
           },
         }}
       />
-      {route === 'current' && <BottomTabs active={mainTab} onSelect={selectMainTab}/>}
-      </div>
+      </AppFrame>
     );
   }
 
@@ -726,301 +740,303 @@ function Screens({
   // The chart of the payment the app is waiting for; null when there is none, or it is for a subscription.
   const awaitedChartId = awaitedPurchase?.chartId ?? null;
 
-  switch (route) {
-    case 'welcome':
-      return withTabs(
-        <WelcomeScreen
-          api={api}
-          onStart={() => {
-            open('consent');
-          }}
-          onOpenTerms={() => {
-            open('terms');
-          }}
-          onOpenSettings={openSettings}
-        />
-      );
-    case 'paywall':
-      return (
-        <PaywallScreen
-          api={api}
-          telegram={telegram}
-          me={me}
-          // A report is paid for a chart. Where the screen sells one, or waits for a payment made for a chart, `Me`
-          // without any chart says that the chart is gone, and the purchase with it: the app starts over instead of waiting.
-          refreshMe={offersReport || awaitedChartId !== null ? refreshMeForChart : refreshMe}
-          reportChartId={paywallChartId}
-          initialKind={paywall.preferredKind}
-          subscriptions={subscriptions}
-          offersReport={offersReport}
-          reportRequired={paywall.reportRequired && offersReport}
-          compatibilityPurchase={paywall.compatibility}
-          refreshCompatibility={(signal) => api.getCompatibilities(20, 0, signal)}
-          onCompatibilityPaid={compatibilityPaid}
-          awaiting={awaitedPurchase === null ? null : { planCode: awaitedPurchase.plan, kind: awaitedPurchase.kind, report: awaitedPurchase.report }}
-          awaitingChartId={awaitedChartId}
-          onAwaiting={(offer, report) => {
-            awaitPayment({
-              plan: offer.plan_code,
-              kind: offer.kind,
-              report,
-              chartId: report ? paywallChartId : null,
-            });
-          }}
-          track={track}
-          back={back}
-          onOpenTerms={() => {
-            open('terms');
-          }}
-          onReportPaid={() => {
-            // Paid for, by the server's word. The user asked for the report with the purchase: it is ordered at once.
-            setReportEntry({ reportId: null, orderAtOnce: true, justPaid: true });
-            replace('report');
-          }}
-          onOpenReport={
-            reportChart === null
-              ? undefined
-              : () => {
-                  setReportEntry({ reportId, orderAtOnce: false, justPaid: false });
-                  replace('report');
-                }
-          }
-          onClose={goBack}
-          onBuildChart={() => {
-            forgetChart();
-            setHome('welcome');
-            setStack(['welcome']);
-          }}
-          onChartGone={handleChartGone}
-          onHaveCode={openAccessCode}
-        />
-      );
-    case 'accessCode':
-      return (
-        <AccessCodeScreen
-          api={api}
-          entitlements={me.entitlements}
-          // The rights are the app's own state: the confirmation is drawn from the answer to the request,
-          // and `Me` is asked again behind it so every other screen sees what the code opened.
-          refreshMe={refreshMe}
-          track={track}
-          back={back}
-          onClose={goBack}
-        />
-      );
-    case 'forecast':
-      // Not reachable without a chart; if it ever is, the screen under this one is the place to be.
-      if (reportChart === null) return <BootScreen />;
-      return (
-        <ForecastScreen
-          api={api}
-          telegram={telegram}
-          share={me.share}
-          chartId={reportChart.chartId}
-          timeZone={null}
-          known={knownForecast}
-          onKnown={rememberForecast}
-          now={clock}
-          track={track}
-          back={back}
-          onAsk={() => {
-            open('ask');
-          }}
-          onSubscribe={canSubscribe ? openSubscriptions : undefined}
-          onClose={goBack}
-          onNotReady={() => {
-            void refreshMeForChart().catch(() => undefined);
-          }}
-        />
-      );
-    case 'today':
-    case 'ask': {
-      const chartId = tabChartId;
-      if (route === 'today') return withTabs(
-        <DailyForecastScreen key={dailyContext} api={api} chartId={chartId} share={me.share} telegram={telegram}
-          known={knownDailyForecast?.context === dailyContext ? knownDailyForecast.day : null}
-          now={clock} onKnown={rememberDailyForecast} onBuildChart={handleMissing} onChartGone={handleChartGone}
-          onSubscribe={canSubscribe ? openSubscriptions : undefined} scroll={dailyScroll} track={track} />
-      );
-      return withTabs(<QuestionsScreen api={api} telegram={telegram} subscribed={me.entitlements.is_active && chartId !== null} chartAvailable={chartId !== null} onSubscribe={canSubscribe ? openSubscriptions : undefined} onBuildChart={handleMissing} onChartGone={handleChartGone} scroll={questionScroll} cache={questionHistoryCache} onCacheChange={setQuestionHistoryCache}/>);
+  /** The screen of the current route, without the shell: the frame above draws the tabs. */
+  const routeScreen = ((): ReactNode => {
+    switch (route) {
+      case 'welcome':
+        return (
+          <WelcomeScreen
+            api={api}
+            onStart={() => {
+              open('consent');
+            }}
+            onOpenTerms={() => {
+              open('terms');
+            }}
+            onOpenSettings={openSettings}
+          />
+        );
+      case 'paywall':
+        return (
+          <PaywallScreen
+            api={api}
+            telegram={telegram}
+            me={me}
+            // A report is paid for a chart. Where the screen sells one, or waits for a payment made for a chart, `Me`
+            // without any chart says that the chart is gone, and the purchase with it: the app starts over instead of waiting.
+            refreshMe={offersReport || awaitedChartId !== null ? refreshMeForChart : refreshMe}
+            reportChartId={paywallChartId}
+            initialKind={paywall.preferredKind}
+            subscriptions={subscriptions}
+            offersReport={offersReport}
+            reportRequired={paywall.reportRequired && offersReport}
+            compatibilityPurchase={paywall.compatibility}
+            refreshCompatibility={(signal) => api.getCompatibilities(20, 0, signal)}
+            onCompatibilityPaid={compatibilityPaid}
+            awaiting={awaitedPurchase === null ? null : { planCode: awaitedPurchase.plan, kind: awaitedPurchase.kind, report: awaitedPurchase.report }}
+            awaitingChartId={awaitedChartId}
+            onAwaiting={(offer, report) => {
+              awaitPayment({
+                plan: offer.plan_code,
+                kind: offer.kind,
+                report,
+                chartId: report ? paywallChartId : null,
+              });
+            }}
+            track={track}
+            back={back}
+            onOpenTerms={() => {
+              open('terms');
+            }}
+            onReportPaid={() => {
+              // Paid for, by the server's word. The user asked for the report with the purchase: it is ordered at once.
+              setReportEntry({ reportId: null, orderAtOnce: true, justPaid: true });
+              replace('report');
+            }}
+            onOpenReport={
+              reportChart === null
+                ? undefined
+                : () => {
+                    setReportEntry({ reportId, orderAtOnce: false, justPaid: false });
+                    replace('report');
+                  }
+            }
+            onClose={goBack}
+            onBuildChart={() => {
+              forgetChart();
+              setHome('welcome');
+              setStack(['welcome']);
+            }}
+            onChartGone={handleChartGone}
+            onHaveCode={openAccessCode}
+          />
+        );
+      case 'accessCode':
+        return (
+          <AccessCodeScreen
+            api={api}
+            entitlements={me.entitlements}
+            // The rights are the app's own state: the confirmation is drawn from the answer to the request,
+            // and `Me` is asked again behind it so every other screen sees what the code opened.
+            refreshMe={refreshMe}
+            track={track}
+            back={back}
+            onClose={goBack}
+          />
+        );
+      case 'forecast':
+        // Not reachable without a chart; if it ever is, the screen under this one is the place to be.
+        if (reportChart === null) return <BootScreen />;
+        return (
+          <ForecastScreen
+            api={api}
+            telegram={telegram}
+            share={me.share}
+            chartId={reportChart.chartId}
+            timeZone={null}
+            known={knownForecast}
+            onKnown={rememberForecast}
+            now={clock}
+            track={track}
+            back={back}
+            onAsk={() => {
+              open('ask');
+            }}
+            onSubscribe={canSubscribe ? openSubscriptions : undefined}
+            onClose={goBack}
+            onNotReady={() => {
+              void refreshMeForChart().catch(() => undefined);
+            }}
+          />
+        );
+      case 'today':
+      case 'ask': {
+        const chartId = tabChartId;
+        if (route === 'today') return (
+          <DailyForecastScreen key={dailyContext} api={api} chartId={chartId} share={me.share} telegram={telegram}
+            known={knownDailyForecast?.context === dailyContext ? knownDailyForecast.day : null}
+            now={clock} onKnown={rememberDailyForecast} onBuildChart={handleMissing} onChartGone={handleChartGone}
+            onSubscribe={canSubscribe ? openSubscriptions : undefined} scroll={dailyScroll} track={track} />
+        );
+        return (<QuestionsScreen api={api} telegram={telegram} subscribed={me.entitlements.is_active && chartId !== null} chartAvailable={chartId !== null} onSubscribe={canSubscribe ? openSubscriptions : undefined} onBuildChart={handleMissing} onChartGone={handleChartGone} scroll={questionScroll} cache={questionHistoryCache} onCacheChange={setQuestionHistoryCache}/>);
+      }
+      case 'report':
+        // Not reachable without a chart; if it ever is, the screen under this one is the place to be.
+        if (reportChart === null) return <BootScreen />;
+        return (
+          <ReportScreen
+            api={api}
+            telegram={telegram}
+            share={me.share}
+            keys={keys}
+            chartId={reportChart.chartId}
+            reportId={reportEntry.reportId}
+            orderAtOnce={reportEntry.orderAtOnce}
+            justPaid={reportEntry.justPaid}
+            apiBaseUrl={apiBaseUrl}
+            supportLink={supportLink}
+            track={track}
+            back={back}
+            onPaymentRequired={(explain) => {
+              // The server refused the order, so what `Me` said before is not to be trusted: asked again, and the
+              // paywall sells from the fresh answer (it may turn out that the report is open and nothing is for sale).
+              void refreshMeForChart().catch(() => undefined);
+              setPaywall({ preferredKind: 'one_off', offersReport: true, reportRequired: explain, compatibility: false });
+              replace('paywall');
+            }}
+            onReportId={setReportId}
+            onReport={(report) => {
+              setKnownReport(report);
+              // A finished report has spent the right it was opened by (a purchase, a free report): `Me` says what is left.
+              if (report.status === 'ready') void refreshMeForChart().catch(() => undefined);
+            }}
+            onReportGone={forgetReport}
+            onChartGone={handleChartGone}
+            isChartThere={isChartThere}
+            onOpenCompatibility={(chartId) => { openCompatibility(chartId); }}
+            onBuyCompatibility={buyCompatibility}
+          />
+        );
+      case 'compatibility':
+        return (
+          <CompatibilityScreen
+            api={api}
+            chartId={compatibilityChartId ?? reportChart?.chartId ?? me.chart_id}
+            compatibilityId={compatibilityId}
+            onCompatibilityId={setCompatibilityId}
+            keys={keys}
+            limits={me.limits}
+            refreshMe={refreshMe}
+            telegram={telegram}
+            supportLink={supportLink}
+            track={track}
+            back={back}
+            onBackToList={backToCompatibilityList}
+            onBuy={buyCompatibility}
+          />
+        );
+      case 'settings':
+        return (
+          <SettingsScreen
+            api={api}
+            telegram={telegram}
+            // Opened from a chart, the settings ask `Me` like every screen that works with one: an answer without
+            // a chart says the data was deleted elsewhere. A user who has built none yet has nothing to lose that way.
+            refreshMe={home === 'current' || shownCharts.built !== null ? refreshMeForChart : refreshMe}
+            supportLink={supportLink}
+            track={track}
+            back={back}
+            onOpenDocument={open}
+            onSubscribe={subscriptions ? openSubscriptions : undefined}
+            // A paid subscription already opens everything: the row is not offered to its owner,
+            // while the route itself stays reachable by a direct address (a gift may be for a second period).
+            onOpenAccessCode={me.subscription.is_active ? undefined : openAccessCode}
+            onOpenCompatibility={openCompatibility}
+            onOpenSavedCompatibility={openSavedCompatibility}
+            onBuyCompatibility={buyCompatibility}
+            compatibilityCache={compatibilityHistoryCache}
+            onCompatibilityCacheChange={setCompatibilityHistoryCache}
+            onDeleted={(hadSubscription) => {
+              setQuestionHistoryCache(null);
+              setCompatibilityHistoryCache(null);
+              onDeleted(hadSubscription);
+            }}
+          />
+        );
+      case 'consent':
+        return (
+          <ConsentScreen
+            accepted={draft.consentVersion !== null}
+            serverError={serverErrors.get('consent')}
+            renewed={termsNotice}
+            back={back}
+            onChange={(accepted) => {
+              // The version recorded is the one of the text on screen at the moment of the tap.
+              update({ consentVersion: accepted ? CONSENT_VERSION : null }, 'consent');
+            }}
+            onOpenDocument={open}
+            onNext={() => {
+              track('consent_accepted', { version: CONSENT_VERSION });
+              setTermsNotice(false);
+              open('birthDate');
+            }}
+            onDecline={() => {
+              // «Not now» takes the tick back and leaves nothing behind: the next visit starts from a clean form.
+              track('step_back', { step: STEP_OF.consent });
+              setDraft(EMPTY_DRAFT);
+              setServerErrors(NO_SERVER_ERRORS);
+              setStack([home]);
+            }}
+          />
+        );
+      case 'privacy':
+      case 'terms':
+        return <DocumentScreen name={route} back={back} />;
+      case 'birthDate':
+        return (
+          <BirthDateScreen
+            value={draft.date}
+            today={today}
+            serverError={serverErrors.get('birth_date')}
+            track={track}
+            back={back}
+            onChange={(date) => {
+              update({ date }, 'birth_date');
+            }}
+            onNext={() => {
+              track('birth_date_done');
+              open('birthTime');
+            }}
+          />
+        );
+      case 'birthTime':
+        return (
+          <BirthTimeScreen
+            mode={draft.timePrecision}
+            time={draft.time}
+            precisionError={serverErrors.get('time_precision')}
+            timeError={serverErrors.get('birth_time')}
+            track={track}
+            back={back}
+            onModeChange={(timePrecision) => {
+              // The option decides whether a time is sent at all, so it answers for both fields.
+              update({ timePrecision }, 'time_precision', 'birth_time');
+            }}
+            onTimeChange={(time) => {
+              update({ time }, 'birth_time');
+            }}
+            onNext={() => {
+              track('birth_time_done');
+              open('birthPlace');
+            }}
+          />
+        );
+      default:
+        // 'birthPlace', and 'chart' without a complete draft (not reachable through the UI).
+        return (
+          <BirthPlaceScreen
+            api={api}
+            telegram={telegram}
+            track={track}
+            // The search bounds come from GET /me: this build keeps no copy of the numbers.
+            limits={me.limits}
+            query={draft.placeQuery}
+            place={draft.place}
+            serverError={serverErrors.get('birth_place')}
+            back={back}
+            onChange={(placeQuery, place) => {
+              update({ placeQuery, place }, 'birth_place');
+            }}
+            onNext={() => {
+              track('birth_place_done');
+              // A new request gets a new verdict on every field.
+              setServerErrors(NO_SERVER_ERRORS);
+              open('chart');
+            }}
+          />
+        );
     }
-    case 'report':
-      // Not reachable without a chart; if it ever is, the screen under this one is the place to be.
-      if (reportChart === null) return <BootScreen />;
-      return (
-        <ReportScreen
-          api={api}
-          telegram={telegram}
-          share={me.share}
-          keys={keys}
-          chartId={reportChart.chartId}
-          reportId={reportEntry.reportId}
-          orderAtOnce={reportEntry.orderAtOnce}
-          justPaid={reportEntry.justPaid}
-          apiBaseUrl={apiBaseUrl}
-          supportLink={supportLink}
-          track={track}
-          back={back}
-          onPaymentRequired={(explain) => {
-            // The server refused the order, so what `Me` said before is not to be trusted: asked again, and the
-            // paywall sells from the fresh answer (it may turn out that the report is open and nothing is for sale).
-            void refreshMeForChart().catch(() => undefined);
-            setPaywall({ preferredKind: 'one_off', offersReport: true, reportRequired: explain, compatibility: false });
-            replace('paywall');
-          }}
-          onReportId={setReportId}
-          onReport={(report) => {
-            setKnownReport(report);
-            // A finished report has spent the right it was opened by (a purchase, a free report): `Me` says what is left.
-            if (report.status === 'ready') void refreshMeForChart().catch(() => undefined);
-          }}
-          onReportGone={forgetReport}
-          onChartGone={handleChartGone}
-          isChartThere={isChartThere}
-          onOpenCompatibility={(chartId) => { openCompatibility(chartId); }}
-          onBuyCompatibility={buyCompatibility}
-        />
-      );
-    case 'compatibility':
-      return (
-        <CompatibilityScreen
-          api={api}
-          chartId={compatibilityChartId ?? reportChart?.chartId ?? me.chart_id}
-          compatibilityId={compatibilityId}
-          onCompatibilityId={setCompatibilityId}
-          keys={keys}
-          limits={me.limits}
-          refreshMe={refreshMe}
-          telegram={telegram}
-          supportLink={supportLink}
-          track={track}
-          back={back}
-          onBackToList={backToCompatibilityList}
-          onBuy={buyCompatibility}
-        />
-      );
-    case 'settings':
-      return (
-        <div className="tabbed">
-        <SettingsScreen
-          api={api}
-          telegram={telegram}
-          // Opened from a chart, the settings ask `Me` like every screen that works with one: an answer without
-          // a chart says the data was deleted elsewhere. A user who has built none yet has nothing to lose that way.
-          refreshMe={home === 'current' || shownCharts.built !== null ? refreshMeForChart : refreshMe}
-          supportLink={supportLink}
-          track={track}
-          back={back}
-          onOpenDocument={open}
-          onSubscribe={subscriptions ? openSubscriptions : undefined}
-          // A paid subscription already opens everything: the row is not offered to its owner,
-          // while the route itself stays reachable by a direct address (a gift may be for a second period).
-          onOpenAccessCode={me.subscription.is_active ? undefined : openAccessCode}
-          onOpenCompatibility={openCompatibility}
-          onOpenSavedCompatibility={openSavedCompatibility}
-          onBuyCompatibility={buyCompatibility}
-          compatibilityCache={compatibilityHistoryCache}
-          onCompatibilityCacheChange={setCompatibilityHistoryCache}
-          onDeleted={(hadSubscription) => {
-            setQuestionHistoryCache(null);
-            setCompatibilityHistoryCache(null);
-            onDeleted(hadSubscription);
-          }}
-        />
-        <BottomTabs active={mainTab} onSelect={selectMainTab}/>
-        </div>
-      );
-    case 'consent':
-      return (
-        <ConsentScreen
-          accepted={draft.consentVersion !== null}
-          serverError={serverErrors.get('consent')}
-          renewed={termsNotice}
-          back={back}
-          onChange={(accepted) => {
-            // The version recorded is the one of the text on screen at the moment of the tap.
-            update({ consentVersion: accepted ? CONSENT_VERSION : null }, 'consent');
-          }}
-          onOpenDocument={open}
-          onNext={() => {
-            track('consent_accepted', { version: CONSENT_VERSION });
-            setTermsNotice(false);
-            open('birthDate');
-          }}
-          onDecline={() => {
-            // «Not now» takes the tick back and leaves nothing behind: the next visit starts from a clean form.
-            track('step_back', { step: STEP_OF.consent });
-            setDraft(EMPTY_DRAFT);
-            setServerErrors(NO_SERVER_ERRORS);
-            setStack([home]);
-          }}
-        />
-      );
-    case 'privacy':
-    case 'terms':
-      return <DocumentScreen name={route} back={back} />;
-    case 'birthDate':
-      return (
-        <BirthDateScreen
-          value={draft.date}
-          today={today}
-          serverError={serverErrors.get('birth_date')}
-          track={track}
-          back={back}
-          onChange={(date) => {
-            update({ date }, 'birth_date');
-          }}
-          onNext={() => {
-            track('birth_date_done');
-            open('birthTime');
-          }}
-        />
-      );
-    case 'birthTime':
-      return (
-        <BirthTimeScreen
-          mode={draft.timePrecision}
-          time={draft.time}
-          precisionError={serverErrors.get('time_precision')}
-          timeError={serverErrors.get('birth_time')}
-          track={track}
-          back={back}
-          onModeChange={(timePrecision) => {
-            // The option decides whether a time is sent at all, so it answers for both fields.
-            update({ timePrecision }, 'time_precision', 'birth_time');
-          }}
-          onTimeChange={(time) => {
-            update({ time }, 'birth_time');
-          }}
-          onNext={() => {
-            track('birth_time_done');
-            open('birthPlace');
-          }}
-        />
-      );
-    default:
-      // 'birthPlace', and 'chart' without a complete draft (not reachable through the UI).
-      return (
-        <BirthPlaceScreen
-          api={api}
-          telegram={telegram}
-          track={track}
-          // The search bounds come from GET /me: this build keeps no copy of the numbers.
-          limits={me.limits}
-          query={draft.placeQuery}
-          place={draft.place}
-          serverError={serverErrors.get('birth_place')}
-          back={back}
-          onChange={(placeQuery, place) => {
-            update({ placeQuery, place }, 'birth_place');
-          }}
-          onNext={() => {
-            track('birth_place_done');
-            // A new request gets a new verdict on every field.
-            setServerErrors(NO_SERVER_ERRORS);
-            open('chart');
-          }}
-        />
-      );
-  }
+  })();
+
+  return <AppFrame active={mainTab} onSelect={selectMainTab}>{routeScreen}</AppFrame>;
 }

@@ -1,4 +1,10 @@
-/* The app already wraps the active screen and its four tabs in this column. */
+/*
+ * The app already wraps the active screen and its four tabs in this column — once, in the shell (round 48).
+ *
+ * The height is `--screen-height`: the smaller of the stable viewport Telegram reports and the area the user can
+ * actually see, with a `100dvh`/`%` fallback in theme.css. Not `100vh`: on iOS in Telegram that is taller than the
+ * window, and the last row of this grid — the panel — would sit under the edge, out of reach.
+ */
 :global(.tabbed) {
   display: grid;
   grid-template-rows: minmax(0, 1fr) auto;
