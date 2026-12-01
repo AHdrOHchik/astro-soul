@@ -4,9 +4,11 @@ import type { Api, CompatibilityList } from '../../api';
 import { HISTORY_PAGE_SIZE, type HistoryPageCache } from '../../lib/history-pagination';
 import { formatDayMonth } from '../../i18n/format';
 import { ru } from '../../i18n/ru';
+import { usePlans } from '../../hooks/usePlans';
 import styles from './CompatibilityHistory.module.css';
 
 const copy = ru.compatibility;
+const COMPAT_PLAN = 'compat_249';
 type Item = CompatibilityList['items'][number];
 type State = { status: 'loading' } | { status: 'error' } | { status: 'ready'; items: Item[]; total: number };
 export type CompatibilityHistoryCache = HistoryPageCache<Item>;
@@ -30,14 +32,13 @@ export function CompatibilityHistory({
   scrollContainer: { current: HTMLElement | null };
 }) {
   const titleId = useId();
-  const initial = cache;
+  // Read once: the cache this screen reports back is not a reason to load the page again (round 48).
+  const [initial] = useState(cache);
   const [state, setState] = useState<State>(() => initial === null
     ? { status: 'loading' }
     : { status: 'ready', items: initial.items, total: initial.total });
   const itemsRef = useRef(initial?.items ?? []);
   const [attempt, setAttempt] = useState(0);
-  const [stars, setStars] = useState<number | null>(null);
-  const [plansLoading, setPlansLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState(false);
   const [hasMore, setHasMore] = useState(() => initial?.hasMore ?? false);
@@ -45,6 +46,10 @@ export function CompatibilityHistory({
   const moreInFlight = useRef(false);
   const visibleItems = state.status === 'ready' ? state.items.filter((item) => item.status !== 'failed') : [];
   const total = state.status === 'ready' ? state.total : 0;
+  // The price is asked for only where there is nothing to show yet: an owner of results does not need it.
+  const plans = usePlans(api, { enabled: state.status === 'ready' && total === 0 });
+  const offer = plans.plans?.find((plan) => plan.plan_code === COMPAT_PLAN && !plan.test) ?? null;
+  const plansFailed = plans.failed || plans.unauthorized;
 
   const loadPage = useCallback(async (offset: number, signal?: AbortSignal) => {
     const result = await api.getCompatibilities(HISTORY_PAGE_SIZE, offset, signal);
@@ -60,27 +65,17 @@ export function CompatibilityHistory({
     setHasMore(hasNext);
     onCacheChange?.({ items: merged, total: totalCount, nextOffset: next, hasMore: hasNext });
     setLoadMoreError(false);
-    if (items.length === 0 && totalCount === 0) {
-      setPlansLoading(true);
-      void api.getPlans(signal).then((plans) => {
-        if (signal?.aborted) return;
-        const offer = plans.find((plan) => plan.plan_code === 'compat_249' && !plan.test);
-        setStars(offer?.stars ?? null);
-      }).catch(() => undefined).finally(() => {
-        if (!signal?.aborted) setPlansLoading(false);
-      });
-    }
     return items;
   }, [api, onCacheChange]);
 
   useEffect(() => {
-    if (cache !== null) return undefined;
+    if (initial !== null) return undefined;
     const controller = new AbortController();
     void Promise.resolve().then(() => loadPage(0, controller.signal)).catch(() => {
       if (!controller.signal.aborted) setState({ status: 'error' });
     });
     return () => { controller.abort(); };
-  }, [api, attempt, cache, loadPage]);
+  }, [attempt, initial, loadPage]);
 
   const loadMore = useCallback(async () => {
     if (!hasMore || loadingMore || moreInFlight.current) return;
@@ -122,7 +117,13 @@ export function CompatibilityHistory({
         <p className={styles.note}>{copy.listCount(total)}</p>
         {visibleItems.length === 0 && total === 0 && <>
           <p className={styles.note}>{copy.listEmpty}</p>
-          {plansLoading ? <p className={styles.note}>{copy.listPriceLoading}</p> : stars === null ? <p className={styles.note}>{copy.noPrice}</p> : <Button disabled={chartId === null || onBuy === undefined} onClick={() => { if (chartId !== null) onBuy?.(chartId); }}>{copy.buy(stars)}</Button>}
+          {plans.plans === null && plans.loading && <p role="status" className={styles.note}>{copy.listPriceLoading}</p>}
+          {plans.plans === null && !plans.loading && plansFailed && <div role="alert" className={styles.message}>
+            <p>{copy.noPrice}</p>
+            <Button variant="secondary" onClick={plans.retry}>{ru.common.retry}</Button>
+          </div>}
+          {plans.plans !== null && offer === null && <p className={styles.note}>{copy.noPrice}</p>}
+          {offer !== null && <Button disabled={chartId === null || onBuy === undefined} onClick={() => { if (chartId !== null) onBuy?.(chartId); }}>{copy.buy(offer.stars)}</Button>}
         </>}
         {visibleItems.length > 0 && <ul className={styles.list}>
           {visibleItems.map((item) => (

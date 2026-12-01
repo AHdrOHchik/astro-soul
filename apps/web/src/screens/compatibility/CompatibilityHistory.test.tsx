@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { CompatibilityList } from '../../api';
 import { ru } from '../../i18n/ru';
-import { fakeApi } from '../../test/fixtures';
+import { cataloguePlans, fakeApi } from '../../test/fixtures';
 import { CompatibilityHistory, type CompatibilityHistoryCache } from './CompatibilityHistory';
 
 const item = (index: number): CompatibilityList['items'][number] => ({
@@ -57,5 +57,63 @@ describe('CompatibilityHistory pagination', () => {
     renderHistory(api, cache);
     expect(screen.getByText('Сохранённый разбор 0')).toBeInTheDocument();
     expect(api.getCompatibilities).toHaveBeenCalledTimes(2);
+  });
+});
+
+/**
+ * The price of the empty cabinet (round 48). It used to be asked for on the signal of the page request, after the
+ * page had filled the cache — and that cache was an effect dependency, so the cleanup aborted the price it had just
+ * asked for. In DevTools that was one `plans` request, `(cancelled)`, and «Загружаем цену…» forever.
+ */
+describe('CompatibilityHistory price', () => {
+  const priceList = (stars: number) => cataloguePlans.map((plan) => (plan.plan_code === 'compat_249' ? { ...plan, stars } : plan));
+
+  it('asks the catalogue once and shows the price the server named, not its own', async () => {
+    const api = fakeApi();
+    const signals: (AbortSignal | undefined)[] = [];
+    api.getCompatibilities.mockResolvedValue(page([], 0, 0));
+    api.getPlans.mockImplementation((signal) => {
+      signals.push(signal);
+      return Promise.resolve(priceList(249));
+    });
+    const cache = { current: null as CompatibilityHistoryCache | null };
+    const scrollContainer = { current: null as HTMLElement | null };
+    const view = render(
+      <CompatibilityHistory api={api} onOpen={vi.fn()} chartId="chart-1" cache={cache.current} onCacheChange={(value) => { cache.current = value; }} scrollContainer={scrollContainer} />,
+    );
+
+    expect(await screen.findByRole('button', { name: ru.compatibility.buy(249) })).toBeInTheDocument();
+    // The app keeps the page cache and hands it back on the next render: that is not a reason to ask again or to cancel.
+    view.rerender(
+      <CompatibilityHistory api={api} onOpen={vi.fn()} chartId="chart-1" cache={cache.current} onCacheChange={(value) => { cache.current = value; }} scrollContainer={scrollContainer} />,
+    );
+
+    expect(api.getPlans).toHaveBeenCalledTimes(1);
+    expect(signals[0]?.aborted).toBe(false);
+    expect(screen.getByRole('button', { name: ru.compatibility.buy(249) })).toBeInTheDocument();
+    expect(screen.queryByText(ru.compatibility.listPriceLoading)).not.toBeInTheDocument();
+  });
+
+  it.each([220, 199])('follows the server when it names %i stars, with no change to the code', async (stars) => {
+    const api = fakeApi();
+    api.getCompatibilities.mockResolvedValue(page([], 0, 0));
+    api.getPlans.mockResolvedValue(priceList(stars));
+    renderHistory(api, { current: null as CompatibilityHistoryCache | null });
+
+    expect(await screen.findByRole('button', { name: ru.compatibility.buy(stars) })).toBeInTheDocument();
+    expect(screen.queryByText(ru.compatibility.noPrice)).not.toBeInTheDocument();
+  });
+
+  it('says the price is unavailable, with a retry, when the catalogue failed', async () => {
+    const api = fakeApi();
+    api.getCompatibilities.mockResolvedValue(page([], 0, 0));
+    api.getPlans.mockRejectedValueOnce(new TypeError('Failed to fetch')).mockResolvedValueOnce(cataloguePlans);
+    renderHistory(api, { current: null as CompatibilityHistoryCache | null });
+
+    expect(await screen.findByText(ru.compatibility.noPrice)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: ru.common.retry }));
+
+    expect(await screen.findByRole('button', { name: ru.compatibility.buy(249) })).toBeInTheDocument();
+    expect(api.getPlans).toHaveBeenCalledTimes(2);
   });
 });

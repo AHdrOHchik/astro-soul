@@ -1,7 +1,8 @@
 import { Button, Card, LockIcon, Skeleton, SkeletonGroup } from '@astro-soul/ui';
-import { useCallback, useEffect, useId, useState } from 'react';
-import { isAbortError, isApiError, type Api, type Report } from '../../api';
+import { useCallback, useId, useState } from 'react';
+import { isApiError, type Api, type Report } from '../../api';
 import { Stars } from '../../components/Stars';
+import { usePlans } from '../../hooks/usePlans';
 import { useRequest } from '../../hooks/useRequest';
 import { formatDayMonthOf } from '../../i18n/format';
 import { ru } from '../../i18n/ru';
@@ -79,26 +80,17 @@ export function ReportTeaser({
   // The price is asked for only where the server said there is no access to this chart: never next to a report
   // that is open, and never in place of the answer it did not give (`unknown`).
   const needsReportPrice = (access.status === 'none' || (access.status === 'open' && !open)) && !paymentPending;
-  const [priceAttempt, setPriceAttempt] = useState(0);
-  const [reportPrice, setReportPrice] = useState<ReportPrice>({ status: 'loading' });
-  useEffect(() => {
-    if (!needsReportPrice) return undefined;
-    const controller = new AbortController();
-    void api
-      .getPlans(controller.signal)
-      .then((plans) => {
-        if (controller.signal.aborted) return;
-        const offer = plans.find((item) => item.plan_code === REPORT_PLAN && !item.test);
-        setReportPrice({ status: 'ready', stars: offer?.stars ?? null });
-      })
-      .catch((error: unknown) => {
-        if (controller.signal.aborted || isAbortError(error)) return;
-        setReportPrice({ status: 'error', unauthorized: isApiError(error) && error.code === 'UNAUTHORIZED' });
-      });
-    return () => {
-      controller.abort();
-    };
-  }, [api, needsReportPrice, priceAttempt]);
+  // The price comes from the one catalogue hook of the app and from nowhere else. A cancelled answer is not an
+  // error and not a missing price: the block keeps waiting, as it did before the question was asked.
+  const catalogue = usePlans(api, { enabled: needsReportPrice });
+  const priceOffer = catalogue.plans?.find((item) => item.plan_code === REPORT_PLAN && !item.test) ?? null;
+  const reportPrice: ReportPrice = !needsReportPrice
+    ? { status: 'loading' }
+    : catalogue.plans !== null
+      ? { status: 'ready', stars: priceOffer?.stars ?? null }
+      : catalogue.failed || catalogue.unauthorized
+        ? { status: 'error', unauthorized: catalogue.unauthorized }
+        : { status: 'loading' };
   // The server names the last report of the user, whatever chart it is about: only this chart's counts here.
   const ofThisChart = useCallback((report: Report) => report.chart_id === null || report.chart_id === chartId, [chartId]);
   const load = useCallback(
@@ -150,10 +142,7 @@ export function ReportTeaser({
             onOrder={onOrder}
             onOpen={onOpen}
             reportPrice={reportPrice}
-            onRetryPrice={() => {
-              setReportPrice({ status: 'loading' });
-              setPriceAttempt((attempt) => attempt + 1);
-            }}
+            onRetryPrice={catalogue.retry}
           />
         )}
       </div>
