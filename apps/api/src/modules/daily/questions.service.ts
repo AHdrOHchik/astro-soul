@@ -181,6 +181,16 @@ export class QuestionsService {
       };
     }
 
+    // Квота читается **до** запуска генерации, а не в объекте ответа
+    // (итерация 50). Дефект, который это закрывает, воспроизводился в CI как
+    // «плавающий» тест: `void generate()` успевал упасть и вернуть попытку
+    // (`refundQuota`) раньше, чем собирался ответ, — и `202` приходил с
+    // `quota.used = 0` сразу после того, как попытка была списана. Клиент
+    // показывал «осталось столько же», а на деле одна попытка уже ушла.
+    // Ответ на приём должен описывать состояние **на момент приёма**: попытка
+    // взята, дальше — дело фоновой генерации и `GET /questions/{id}`.
+    const quota = await this.quota(userId, context);
+
     // Ответ считается в фоне: 202 отвечает сразу, иначе HTTP-запрос держал бы
     // соединение всё время генерации.
     void this.generate(outcome.row, chart.data.chart as Chart, topic, userId);
@@ -188,7 +198,7 @@ export class QuestionsService {
     return {
       id: outcome.row.id,
       status: 'pending',
-      quota: await this.quota(userId, context),
+      quota,
     };
   }
 

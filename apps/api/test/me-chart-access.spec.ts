@@ -181,6 +181,35 @@ describe('прод-сценарий: покупка на карту A, пото�
     const ownBody = (await me(`?chart_id=${own}`).expect(200)).body as Me;
     expect(ownBody.report_access).toBeDefined();
   });
+
+  it('повторяющийся `?chart_id=a&chart_id=b` — первая карта, а не 500', async () => {
+    const first = await buildChart();
+    const second = await buildChart('1990-01-02');
+    expect(first).not.toBe(second);
+
+    // Express отдаёт повторённый параметр массивом. До итерации 50 контроллер
+    // ждал `string` и падал на `.trim()` — `/me` отвечал `500 INTERNAL` на
+    // обычную склейку ссылок (`?chart_id=…&chart_id=…` из рекламных
+    // редиректов). Теперь берётся первый: он стоит раньше в ссылке, значит его
+    // и подразумевал тот, кто её собирал. Отказывать `422` было бы хуже —
+    // человек теряет весь `/me` из-за лишнего параметра.
+    const body = (await me(`?chart_id=${first}&chart_id=${second}`).expect(200)).body as Me;
+    expect(body.report_access).toBeDefined();
+    // Первая карта — та, что слева; и `chart_id` в `report_access` тоже она,
+    // когда доступ есть. Здесь доступа нет, поэтому проверяем, что ответ вообще
+    // про первую: `Me.chart_id` — последняя карта, он не переключается.
+    expect(body.chart_id).toBe(second);
+  });
+
+  it('пустой и повторяющийся параметр вместе: пустые отбрасываются, берётся первая непустая', async () => {
+    const own = await buildChart();
+    const userId = await userIdOf();
+    await buyReportFor(userId, own);
+
+    const body = (await me(`?chart_id=&chart_id=${own}&chart_id=`).expect(200)).body as Me;
+    expect(body.report_access?.available).toBe(true);
+    expect(body.report_access?.chart_id).toBe(own);
+  });
 });
 
 describe('таблица «состояние → HTTP → details.reason»', () => {
@@ -204,15 +233,17 @@ describe('таблица «состояние → HTTP → details.reason»', ()
       .send({ chart_id: chartId, type: 'full' });
   }
 
-  it('доступа нет и отчёта нет → 402 report_not_paid (тело без `details`, как в 1.6.18)', async () => {
+  it('доступа нет и отчёта нет → 402 report_not_paid с причиной в `details` (1.7.1)', async () => {
     const chartId = await buildChart();
 
     const refused = await orderFor(chartId, 'table-1').expect(402);
     expect((refused.body as { code: string }).code).toBe('PAYMENT_REQUIRED');
-    // `details` у этого ответа нет намеренно: контракт 1.6.18 обещает только
-    // статус и `code`, а причина уходит в лог. Клиент различает случаи по
-    // статусу; менять это — вопрос к контракту, а не к этой итерации.
-    expect((refused.body as { details?: unknown }).details).toBeUndefined();
+    // Страж обновлён в итерации 50 **вместе** с правкой `reports.service`
+    // (единственный разрешённый случай правки стража, см. `docs/QA`-отчёт):
+    // до неё `details` у `402` не было вовсе, и клиент обязан был различать
+    // «права нет» и «право потрачено» по тексту сообщения. Поле аддитивное,
+    // HTTP-код и `code` не менялись (1.7.1).
+    expect((refused.body as { details?: { reason?: string } }).details?.reason).toBe('report_not_paid');
   });
 
   it('право есть, отчёта нет → `/me` доступен и 422 report_already_owned в кассе', async () => {

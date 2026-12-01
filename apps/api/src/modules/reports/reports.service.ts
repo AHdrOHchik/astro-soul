@@ -220,6 +220,17 @@ interface Budget {
   readonly reportId: string;
   costRub: number;
   attempts: number;
+  /**
+   * Сумма токенов за все вызовы (итерация 50) — для лога.
+   *
+   * Почему рядом со стоимостью, а не вместо неё: `reports.llm_tokens_in/out`
+   * уже копятся `addCost`, то есть счётчик один и он в БД. В логе до этого
+   * были только стоимость и число попыток, поэтому «сколько на самом деле
+   * стоил разбор» приходилось считать из цены — а цена зависит от курса и
+   * тарифа модели и меняется без изменений в коде. Токены — первичны.
+   */
+  tokensIn: number;
+  tokensOut: number;
 }
 
 function contractStatus(status: string): ReportView['status'] {
@@ -322,15 +333,26 @@ export class ReportsService {
       // купить), и клиенту не нужно угадывать по тексту сообщения.
       const settled = await this.access.hasSettledReportGrant(userId);
 
-      // Тело ответа: у `report_not_paid` `details` по-прежнему нет (контракт
-      // 1.6.18 обещает только статус и `code`), а у нового `report_grant_settled`
-      // причина есть — иначе «право потрачено» и «права не было» не различить.
+      // Тело ответа: **обе** причины лежат в `details.reason` (итерация 50).
+      //
+      // До этого у `report_not_paid` `details` не было вовсе — по обещанию
+      // 1.6.18 «статус и `code`». На практике это значило, что клиент обязан
+      // обрабатывать два разных тела на одном `402`: у `report_grant_settled`
+      // причина есть, у `report_not_paid` её нет. Различить «права никогда не
+      // было» и «право потрачено» по статусу нельзя, а текст сообщения —
+      // не контракт. Поле аддитивное (HTTP-код и `code` не менялись), старые
+      // клиенты его не читают и не ломаются.
+      //
+      // Страж `report-access-grants.spec.ts` фиксировал отсутствие `details`
+      // как обещание 1.6.18 — обновлён вместе с этой правкой и явно об этом
+      // говорит; другого изменения стражей в итерации нет.
+      const reason = settled ? 'report_grant_settled' : 'report_not_paid';
       throw new ApiError('PAYMENT_REQUIRED', 402, {
         message: settled
           ? 'Бесплатный разбор уже использован. Полный разбор — отдельная покупка'
           : 'Полный разбор — отдельная покупка. Оформи её на экране разбора',
-        reason: settled ? 'report_grant_settled' : 'report_not_paid',
-        ...(settled ? { details: { reason: 'report_grant_settled' } } : {}),
+        reason,
+        details: { reason },
       });
     }
 
@@ -572,7 +594,7 @@ export class ReportsService {
 
   /** Генерация: статусы `planning` → `writing` → `ready` (или `failed`). */
   private async run(reportId: string): Promise<void> {
-    const budget: Budget = { reportId, costRub: 0, attempts: 0 };
+    const budget: Budget = { reportId, costRub: 0, attempts: 0, tokensIn: 0, tokensOut: 0 };
     const sectionStatus: Partial<Record<SectionKey, 'ok' | 'regenerated' | 'failed'>> = {};
     const validation: ValidationEntry[] = [];
     // Что нормализация поправила: нужно и в `ready`, и в `failed`.
@@ -761,6 +783,8 @@ export class ReportsService {
         report_id: reportId,
         attempts: budget.attempts,
         cost_rub: budget.costRub,
+        tokens_in: budget.tokensIn,
+        tokens_out: budget.tokensOut,
         chapters: chapters.length,
         // Частичный разбор виден в логе без похода в БД: сколько глав не
         // собралось и какие именно.
@@ -787,6 +811,8 @@ export class ReportsService {
         code,
         attempts: budget.attempts,
         cost_rub: budget.costRub,
+        tokens_in: budget.tokensIn,
+        tokens_out: budget.tokensOut,
         error: error instanceof Error ? error.message : String(error),
       });
 
@@ -1229,6 +1255,8 @@ export class ReportsService {
     const response = await this.llm.complete({ messages });
     budget.costRub = Math.round((budget.costRub + response.usage.costRub) * 10_000) / 10_000;
     budget.attempts += 1;
+    budget.tokensIn += response.usage.promptTokens;
+    budget.tokensOut += response.usage.completionTokens;
     await this.repo.addCost(
       budget.reportId,
       {

@@ -23,18 +23,33 @@ export class MeController {
   async getMe(
     @CurrentUser() auth: VerifiedInitData,
     @Query('start') start?: string,
-    @Query('chart_id') chartId?: string,
+    // Повторяющийся параметр (`?chart_id=a&chart_id=b`) Express отдаёт
+    // массивом. Тип поэтому `string | string[]`, а не `string`: до итерации 50
+    // здесь стоял `string`, и `.trim()` на массиве падал `TypeError` → `500
+    // INTERNAL` — то есть `/me` ронялся запросом, а не отвечал ошибкой.
+    @Query('chart_id') chartId?: string | string[],
   ): Promise<Me> {
     const options: { start?: string; chartId?: string } = {};
 
-    if (start !== undefined) {
+    if (typeof start === 'string') {
       options.start = start;
     }
 
     // Пустой `?chart_id=` — то же, что его отсутствие: `?chart_id=` приходит
     // от старых сборок клиента, и 422 на пустое значение сломало бы `/me`.
-    if (chartId !== undefined && chartId.trim() !== '') {
-      options.chartId = chartId;
+    //
+    // Несколько `chart_id` — берём **первый непустой**. Выбрано так, а не
+    // `422`: контракт описывает параметр в единственном числе, массив приходит
+    // от склейки ссылок (рекламные редиректы, старые сборки), и отказывать в
+    // `/me` целиком из-за лишнего параметра хуже, чем ответить про одну карту.
+    // Первый — потому что он стоит раньше в ссылке, то есть его и подразумевал
+    // тот, кто её собирал; «непустой» — потому что `?chart_id=&chart_id=X` уже
+    // встречается в живых ссылках, и пустая половина не должна затирать карту.
+    const candidates = Array.isArray(chartId) ? chartId : [chartId];
+    const rawChartId = candidates.find((value) => value !== undefined && value.trim() !== '');
+
+    if (rawChartId !== undefined) {
+      options.chartId = rawChartId;
     }
 
     return this.meService.getMe(auth, options);

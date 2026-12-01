@@ -522,6 +522,54 @@ describe('разборы', () => {
     expect(response.body.details.reason).toBe('report_not_regenerable');
   });
 
+  it('солярный разбор в ленте: `kind = solar`, год и `solar_id` отдельными полями', async () => {
+    const chart = await ctx.db.queryOne<{ id: string }>(
+      `SELECT id::text AS id FROM charts WHERE user_id = $1`,
+      [userId],
+    );
+
+    // Соляр без своего `solar_returns` (так выглядят строки, созданные до 0042):
+    // год `null`, и лента не должна падать на `undefined`. Раньше `kind =
+    // 'solar'` проходил, но год не показывался вовсе — поддержка видела три
+    // одинаковых «solar» на одну карту и не могла сказать, за какой год.
+    const solar = await ctx.db.queryOne<{ id: string }>(
+      `INSERT INTO reports (chart_id, user_id, kind, status, report_structure_version,
+                            prompt_version, chart_facts_version)
+       VALUES ($1, $2, 'solar', 'failed', 'structure_v1', 'prompts_v1', 'v1')
+       RETURNING id::text AS id`,
+      [chart?.id, userId],
+    );
+
+    const response = await asAdmin('get', '/api/v1/admin/reports?kind=solar').expect(200);
+    expect(response.body.items).toHaveLength(1);
+    expect(response.body.items[0]).toMatchObject({
+      id: solar?.id,
+      kind: 'solar',
+      status: 'failed',
+      solar_id: null,
+      solar_year_start: null,
+    });
+
+    // И с настоящим годом: `solar_id` равен строке `solar_returns`, а
+    // `solar_year_start` — её дата. Формат — `YYYY-MM-DD`: панель печатает его
+    // строкой, и полный ISO с временем там читался бы как ошибка.
+    const nextYear = await ctx.db.queryOne<{ id: string }>(
+      `INSERT INTO solar_returns
+         (chart_id, user_id, solar_year_start, solar_year_end, natal_sun_longitude,
+          return_sun_longitude, place_label, tz)
+       VALUES ($1, $2, '2027-05-17T10:00:00Z', '2028-05-16T10:00:00Z', 56.1, 56.1, 'Москва', 'Europe/Moscow')
+       RETURNING id::text AS id`,
+      [chart?.id, userId],
+    );
+    await ctx.db.query(`UPDATE reports SET solar_return_id = $2 WHERE id = $1`, [solar?.id, nextYear?.id]);
+
+    const withYear = await asAdmin('get', '/api/v1/admin/reports?kind=solar').expect(200);
+    expect(withYear.body.items[0]).toMatchObject({
+      solar_id: nextYear?.id,
+      solar_year_start: '2027-05-17',
+    });
+  });
+
   it('лента отдаёт разборы с фильтрами и без текста', async () => {
     await seedReport('failed');
 

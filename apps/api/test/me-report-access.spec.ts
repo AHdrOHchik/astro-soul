@@ -43,6 +43,7 @@ const BIRTH = {
 const REPORT_PLAN = 'one_149';
 
 const USER_ID = 445_100_001;
+const USER_ID_2 = 445_100_002;
 
 type ReportAccessBody = {
   available: boolean;
@@ -392,6 +393,50 @@ describe('1.6.19: /me.report_access и заказ согласованы в ше
 
     expect(ordered.status).toBe(202);
     expect(ordered.body.report_id).toEqual(expect.any(String));
+  });
+
+  it('`source = partner`, `subscription.plan = none` — доступ есть, а подписки нет', async () => {
+    // Обещание 1.7.0 одной строкой (`docs/REPORT-ACCESS.md`): `report_access` —
+    // единственная дверь, и `subscription.is_active` в неё не входит. Партнёр
+    // выдаёт `all_access` на 14 дней, подписки у человека нет вовсе — и разбор
+    // всё равно открыт. Подписка отвечает за другое (ежедневные разборы,
+    // совместимость), и связывать их значило бы «нет подписки — нет подарка».
+    const account = await newAccount();
+    await ctx.db.query(
+      `INSERT INTO grants (user_id, kind, source, days, starts_at, expires_at)
+       VALUES ($1, 'all_access', 'partner', 14, now(), now() + interval '14 days')`,
+      [account.userId],
+    );
+
+    const me = (await request(ctx.app.getHttpServer())
+      .get('/api/v1/me')
+      .set(INIT_DATA_HEADER, initDataFor())
+      .expect(200)) as unknown as { body: MeBody & { subscription: { plan: string } } };
+
+    expect(me.body.subscription.plan).toBe('none');
+    expect(me.body.report_access).toEqual({
+      available: true,
+      source: 'all_access',
+      expires_at: expect.any(String),
+      chart_id: null,
+    });
+
+    // Второй источник, `single_report`, ведёт себя так же — подписки нет, а
+    // право есть. Проверять оба важно: `all_access` можно случайно завязать на
+    // подписку, а подарок — нет, и расхождение заметили бы только в проде.
+    const gifted = await newAccount(USER_ID_2);
+    await ctx.db.query(`INSERT INTO grants (user_id, kind, source) VALUES ($1, 'single_report', 'admin')`, [
+      gifted.userId,
+    ]);
+
+    const giftMe = (await request(ctx.app.getHttpServer())
+      .get('/api/v1/me')
+      .set(INIT_DATA_HEADER, initDataFor(USER_ID_2))
+      .expect(200)) as unknown as { body: MeBody & { subscription: { plan: string } } };
+
+    expect(giftMe.body.subscription.plan).toBe('none');
+    expect(giftMe.body.report_access?.available).toBe(true);
+    expect(giftMe.body.report_access?.source).toBe('single_report');
   });
 
   it('`chart_id: null` в заказе разбора — 422 и ни одной строки в счётах', async () => {
