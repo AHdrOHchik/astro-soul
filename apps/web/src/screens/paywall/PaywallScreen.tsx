@@ -23,6 +23,7 @@ import { Stars } from '../../components/Stars';
 import { formatCount, formatDay, formatMoment } from '../../i18n/format';
 import { ru } from '../../i18n/ru';
 import { copy30 } from '../../i18n/round30';
+import { usePlans } from '../../hooks/usePlans';
 import { grants, REPORT_PLAN } from '../../lib/plans';
 import { wait } from '../../lib/wait';
 import type { InvoiceStatus, Telegram } from '../../telegram';
@@ -108,10 +109,6 @@ export interface PaywallScreenProps {
  * `processing`: it did not arrive in time.
  */
 type Phase = 'choosing' | 'invoicing' | 'paying' | 'confirming' | 'processing';
-type PlansRequest =
-  | { status: 'loading' }
-  | { status: 'ready'; plans: PlanOffer[] }
-  | { status: 'error'; unauthorized: boolean };
 
 /** What went wrong with the last attempt, said next to the button. A cancelled invoice is not one of these. */
 type Problem =
@@ -148,6 +145,20 @@ function problemOf(error: unknown): Problem {
  * The screen never decides that something was paid for. Telegram's «paid» only starts the
  * question to the server; what the server's `Me` grants is the answer.
  */
+/**
+ * The plan the screen is about to sell. The user's pick wins while the server still offers it; otherwise the kind the
+ * screen was opened for is picked, and nothing is picked where the catalogue has no such plan.
+ */
+function chosenPlan(available: PlanOffer[], picked: OrderablePlanCode | null, initialKind: PlanKind | null): PlanOffer | null {
+  if (picked !== null) {
+    const found = available.find((offer) => offer.plan_code === picked);
+    if (found !== undefined) return found;
+  }
+  const regular = available.filter((offer) => !offer.test);
+  const preferred = initialKind === null ? undefined : regular.find((offer) => offer.kind === initialKind);
+  return preferred ?? null;
+}
+
 function displayablePlans(
   plans: PlanOffer[],
   options: { subscriptions: boolean; subscribed: boolean; offersReport: boolean; hasChart: boolean; compatibilityPurchase?: boolean },
@@ -190,10 +201,13 @@ export function PaywallScreen({
   const titleId = useId();
   const groupName = useId();
   const subscribed = me.entitlements.is_active;
-  const [plansRequest, setPlansRequest] = useState<PlansRequest>({ status: 'loading' });
-  const [reloadPlans, setReloadPlans] = useState(0);
-  const [chosen, setChosen] = useState<OrderablePlanCode | null>(null);
-  const visiblePlans = displayablePlans(plansRequest.status === 'ready' ? plansRequest.plans : [], {
+  // The catalogue is one request for the whole app (hooks/usePlans): this screen only reads it.
+  const catalogue = usePlans(api);
+  // What the user picked on this visit: the plan on screen is derived from it and from the catalogue, so a plan the
+  // server stopped offering cannot stay chosen, and no effect has to write the choice back into state (round 48).
+  const [picked, setPicked] = useState<OrderablePlanCode | null>(null);
+  const answered = catalogue.plans ?? [];
+  const visiblePlans = displayablePlans(answered, {
     subscriptions,
     subscribed,
     offersReport,
@@ -202,13 +216,13 @@ export function PaywallScreen({
   });
   const offered = visiblePlans.filter((offer) => !offer.test);
   const testOffered = visiblePlans.filter((offer) => offer.test);
-  const plan = chosen === null ? null : visiblePlans.find((offer) => offer.plan_code === chosen) ?? null;
-  const expectedPlanMissing = plansRequest.status === 'ready' && (
+  const plan = chosenPlan(visiblePlans, picked, initialKind);
+  const expectedPlanMissing = catalogue.plans !== null && (
     compatibilityPurchase
-      ? !plansRequest.plans.some((offer) => offer.plan_code === 'compat_249' && !offer.test)
+      ? !answered.some((offer) => offer.plan_code === 'compat_249' && !offer.test)
       : offersReport
-        ? !plansRequest.plans.some((offer) => offer.plan_code === REPORT_PLAN && !offer.test)
-        : initialKind === 'subscription' && subscriptions && !subscribed && !plansRequest.plans.some((offer) => offer.kind === 'subscription' && !offer.test)
+        ? !answered.some((offer) => offer.plan_code === REPORT_PLAN && !offer.test)
+        : initialKind === 'subscription' && subscriptions && !subscribed && !answered.some((offer) => offer.kind === 'subscription' && !offer.test)
   );
   // Opened while a payment is still on its way to the server: the screen starts where that payment left off.
   const [phase, setPhase] = useState<Phase>(awaiting === null ? 'choosing' : 'processing');
@@ -235,36 +249,6 @@ export function PaywallScreen({
     };
   }, []);
 
-  // A fresh authenticated, no-store catalogue is requested every time this screen mounts.
-  useEffect(() => {
-    const controller = new AbortController();
-    void api
-      .getPlans(controller.signal)
-      .then((plans) => {
-        if (controller.signal.aborted) return;
-        const available = displayablePlans(plans, {
-          subscriptions,
-          subscribed,
-          offersReport,
-          hasChart: reportChartId !== null,
-          compatibilityPurchase,
-        });
-        setPlansRequest({ status: 'ready', plans });
-        setChosen((current) => {
-          if (current !== null && available.some((offer) => offer.plan_code === current)) return current;
-          const regular = available.filter((offer) => !offer.test);
-          const preferred = initialKind === null ? undefined : regular.find((offer) => offer.kind === initialKind);
-          return preferred?.plan_code ?? null;
-        });
-      })
-      .catch((error: unknown) => {
-        if (controller.signal.aborted || isAbortError(error)) return;
-        setPlansRequest({ status: 'error', unauthorized: isApiError(error) && error.code === 'UNAUTHORIZED' });
-      });
-    return () => {
-      controller.abort();
-    };
-  }, [api, compatibilityPurchase, initialKind, offersReport, reloadPlans, reportChartId, subscribed, subscriptions]);
 
   /** Asks the server whether the purchase arrived, `attempts` times at most. */
   const confirm = async (
@@ -312,8 +296,7 @@ export function PaywallScreen({
   const refreshCatalogue = () => {
     setProblem(null);
     setInvoices({});
-    setPlansRequest({ status: 'loading' });
-    setReloadPlans((count) => count + 1);
+    catalogue.retry();
   };
 
   const pay = async () => {
@@ -476,7 +459,8 @@ export function PaywallScreen({
       </Screen>
     );
   }
-  if (plansRequest.status === 'loading') {
+  // The first answer has not arrived yet: a skeleton, never «nothing on sale».
+  if (catalogue.plans === null && catalogue.loading) {
     return (
       <Screen labelledBy={titleId} back={back} busy>
         <div className={styles.content}>
@@ -488,22 +472,31 @@ export function PaywallScreen({
       </Screen>
     );
   }
-  if (plansRequest.status === 'error') {
-    const expired = plansRequest.unauthorized;
+  // Nothing to show and nothing on its way: either the session is over (no price is guessed in its place) or the
+  // request failed, and the question can be repeated.
+  if (catalogue.plans === null) {
+    const expired = catalogue.unauthorized;
     return (
       <Screen back={back}>
         <StateView
           icon={<StarsIcon />}
           title={expired ? copy.sessionExpired : copy.plansError}
         >
-          {!expired && (
-            <Button
-              onClick={() => {
-                setPlansRequest({ status: 'loading' });
-                setReloadPlans((count) => count + 1);
-              }}
-            >
-              {copy.retryPlans}
+          {!expired && <Button onClick={catalogue.retry}>{copy.retryPlans}</Button>}
+        </StateView>
+      </Screen>
+    );
+  }
+  // The server answered with an empty list: the prices are not there, and this is said instead of «nothing on sale».
+  if (answered.length === 0) {
+    return (
+      <Screen back={back}>
+        <StateView icon={<StarsIcon />} title={copy.plansEmpty} text={copy.plansEmptyText}>
+          <Button onClick={catalogue.retry}>{copy.retryPlans}</Button>
+          {/* A code is not a purchase: the way to it stays open whatever the catalogue says. */}
+          {onHaveCode && (
+            <Button variant="secondary" onClick={onHaveCode}>
+              {copy.haveCode}
             </Button>
           )}
         </StateView>
@@ -545,7 +538,7 @@ export function PaywallScreen({
         value={offer.plan_code}
         checked={plan?.plan_code === offer.plan_code}
         onSelect={(value) => {
-          setChosen(value);
+          setPicked(value);
           setProblem(null);
         }}
         title={offer.title}
@@ -587,6 +580,12 @@ export function PaywallScreen({
           </Notice>
         )}
         {subscribed && <Notice>{activeLine}</Notice>}
+        {/* Prices of an older answer stay on screen while a newer one is on its way: the line says which they are. */}
+        {catalogue.loading && (
+          <p role="status" className={styles.note}>
+            {copy.refreshingPlans}
+          </p>
+        )}
         {offered.length > 0 && (
           <fieldset className={styles.options} disabled={busy}>
             <legend>

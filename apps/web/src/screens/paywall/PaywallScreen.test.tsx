@@ -166,23 +166,23 @@ describe('PaywallScreen', () => {
     expect(api.getPlans).toHaveBeenCalledOnce();
   });
 
-  it('does not turn the StrictMode cleanup AbortError into a catalogue error', async () => {
+  it('asks the catalogue once under StrictMode and does not cancel that request', async () => {
     const pending = deferred<PlanOffer[]>();
     const api = fakeApi();
-    api.getPlans
-      .mockImplementationOnce((signal) => new Promise<PlanOffer[]>((_resolve, reject) => {
-        signal?.addEventListener('abort', () => {
-          reject(new DOMException('Aborted', 'AbortError'));
-        }, { once: true });
-      }))
-      .mockReturnValueOnce(pending.promise);
+    const signals: (AbortSignal | undefined)[] = [];
+    api.getPlans.mockImplementation((signal) => {
+      signals.push(signal);
+      return pending.promise;
+    });
     setup({ api, strict: true });
 
+    // A double mount is one question: the second screen joins the first request instead of cancelling it (round 48).
     await waitFor(() => {
-      expect(api.getPlans).toHaveBeenCalledTimes(2);
+      expect(api.getPlans).toHaveBeenCalledTimes(1);
     });
     expect(screen.getByRole('status')).toHaveTextContent(copy.loadingPlans);
     expect(screen.queryByRole('heading', { name: copy.plansError })).not.toBeInTheDocument();
+    expect(signals[0]?.aborted).toBe(false);
     pending.resolve(cataloguePlans);
     expect(await option(offer('one_149').title)).toBeInTheDocument();
   });
@@ -260,11 +260,12 @@ describe('PaywallScreen', () => {
     expect(telegram.openInvoice).toHaveBeenCalledWith(reportInvoice.invoice_link);
   });
 
-  it('has no payment button and says payment is temporarily unavailable when the expected plan is missing', async () => {
+  it('has no payment button and says the prices are unavailable when the server sent none', async () => {
     const api = fakeApi();
     api.getPlans.mockResolvedValue([]);
     setup({ api });
-    expect(await screen.findByRole('heading', { name: copy.priceUnavailable })).toBeInTheDocument();
+    // An empty answer is not «nothing on sale»: the prices did not arrive, and the question can be repeated (round 48).
+    expect(await screen.findByRole('heading', { name: copy.plansEmpty })).toBeInTheDocument();
     expect(screen.queryByRole('radio')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /^Оплатить/ })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: copy.retryPlans })).toBeEnabled();

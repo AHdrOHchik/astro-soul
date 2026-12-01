@@ -416,6 +416,11 @@ export const ru = {
     loadingPlans: 'Загружаем тарифы…',
     plansError: 'Не получилось загрузить тарифы',
     retryPlans: 'Попробовать снова',
+    /** The server answered, but with no plans at all: not «nothing on sale», which is a choice of the app. */
+    plansEmpty: 'Тарифы временно недоступны',
+    plansEmptyText: 'Цены не пришли с сервера. Попробуй ещё раз через минуту.',
+    /** Under a list that is being asked for again: the shown prices stay, the line says they are being checked. */
+    refreshingPlans: 'Обновляем тарифы…',
     sessionExpired: 'Сессия устарела, закрой и открой приложение заново',
     testPlans: 'Тестовые (1 ⭐)',
     testPlansNote: 'Для проверки оплаты. Не для продажи.',
