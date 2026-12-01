@@ -108,7 +108,7 @@ solar_already_exists`, и в `reports` **одна** строка: гонку з�
 | API vitest (вся сюита, реальный PG) | 84 файла / 1164 теста, все зелёные |
 | `tsc --noEmit` (api)                | 0 ошибок                           |
 | `eslint --max-warnings=0`           | 0 ошибок                           |
-| admin vitest / web vitest           | 248 / 1004, все зелёные            |
+| admin vitest / web vitest           | 248 / 1032, все зелёные            |
 | `pnpm typecheck` (вкл. `gen:api:check`) | чисто, типы контракта 1.7.0 совпадают |
 
 ## 5. Не проверено
