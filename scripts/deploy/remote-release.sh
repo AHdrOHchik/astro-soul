@@ -112,6 +112,42 @@ mapfile -t compose_images < <("${COMPOSE[@]}" config --images)
 # Сравниваем без учёта регистра: host-edge.yml может быть написан и с большой
 # буквы, compose всё равно нормализует имя в нижний регистр.
 compose_images_lc="$(printf '%s\n' "${compose_images[@]}" | tr '[:upper:]' '[:lower:]')"
+
+# Б-9.3: страж незаменённой заглушки. Если в host-edge.yml остались OWNER,
+# <owner> или пустой тег, compose тихо молится на несуществующий образ — ловим
+# это до проверок образов/скачивания/миграций и печатаем фактические строки
+# image: из резолвленного конфига, чтобы было видно, что не так.
+placeholder_hits=0
+while IFS= read -r img_line; do
+  val="${img_line#*image:}"
+  val="${val//\"/}"
+  val="${val//\'/}"
+  val="${val// /}"
+  [[ -n "$val" ]] || continue
+  bad=""
+  case "$val" in
+    *'${'*|*'<'*|*'>'*) bad="не разрешённая переменная/плейсхолдер" ;;
+  esac
+  if [[ -z "$bad" ]] && grep -qi 'owner' <<< "$val"; then
+    bad="имя образа содержит owner — не заменена заглушка"
+  fi
+  if [[ -z "$bad" ]]; then
+    tag_part="${val##*:}"
+    if [[ "$tag_part" == "$val" || -z "$tag_part" ]]; then
+      bad="пустой тег образа"
+    fi
+  fi
+  if [[ -n "$bad" ]]; then
+    echo "FAIL: $bad: $img_line" >&2
+    placeholder_hits=$((placeholder_hits + 1))
+  fi
+done < <("${COMPOSE[@]}" config 2>/dev/null | grep -E '^[[:space:]]*image:')
+if [[ "$placeholder_hits" -gt 0 ]]; then
+  echo "Фактические строки image: в резолвленном конфиге:" >&2
+  "${COMPOSE[@]}" config 2>/dev/null | grep -E '^[[:space:]]*image:' >&2 || true
+  die "не заменена заглушка в deploy/host-edge.yml (OWNER/<owner>/пустой тег) — деплой остановлен до скачивания образов и миграций"
+fi
+
 require_compose_image() {
   grep -Fxq "$1" <<< "$compose_images_lc" || \
     die "в compose нет образа $1 — поправь deploy/host-edge.yml (имя GHCR в нижнем регистре, тег версии, не latest); compose видит: $(printf '%s ' "${compose_images[@]}")"
