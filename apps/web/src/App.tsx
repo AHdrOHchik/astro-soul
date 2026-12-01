@@ -2,7 +2,7 @@ import { Button, InfoIcon, Screen, StateView } from '@astro-soul/ui';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { AnalyticsStep, Track } from './analytics';
-import type { Api, ChartCreateRequest, ChartResult, FieldError, Forecast, ForecastDay, Me, OrderablePlanCode, PlanKind, Question, Report } from './api';
+import type { Api, ChartCreateRequest, ChartResult, FieldError, Forecast, ForecastDay, Me, OrderablePlanCode, PlanKind, Question, Report, Solar } from './api';
 import { ErrorState } from './components/ErrorState';
 import { useRequest } from './hooks/useRequest';
 import { CONSENT_VERSION, ru } from './i18n/ru';
@@ -32,6 +32,8 @@ import { PaywallScreen } from './screens/paywall/PaywallScreen';
 import { ReportScreen } from './screens/report/ReportScreen';
 import { DeletedScreen } from './screens/settings/DeletedScreen';
 import { SettingsScreen } from './screens/settings/SettingsScreen';
+import { SolarScreen } from './screens/solar/SolarScreen';
+import type { SolarMemory } from './screens/solar/SolarEntry';
 import { WelcomeScreen } from './screens/welcome/WelcomeScreen';
 import type { Telegram } from './telegram';
 
@@ -208,7 +210,8 @@ type Route =
   | 'ask'
   | 'settings'
   | 'compatibility'
-  | 'accessCode';
+  | 'accessCode'
+  | 'solar';
 /** Where the stack starts: at the user's chart, or at the welcome screen while there is none. */
 type Home = Extract<Route, 'welcome' | 'current'>;
 
@@ -231,6 +234,7 @@ const STEP_OF: Record<Route, AnalyticsStep> = {
   settings: 'settings',
   compatibility: 'compatibility',
   accessCode: 'access_code',
+  solar: 'solar',
 };
 
 /** The screens that collect the chart request, in the order the user passes them. */
@@ -320,6 +324,14 @@ interface ReportEntry {
   orderAtOnce: boolean;
   /** The report was bought a moment ago, in this visit. */
   justPaid: boolean;
+}
+
+/** Which year the screen opens, and whether the tap that led there asked for a new one. */
+interface SolarEntryState {
+  /** The year this session has seen; null when it has seen none, and the screen asks the server. */
+  solarId: string | null;
+  /** The tap that led to the screen asked for the year: it is ordered at once. */
+  orderAtOnce: boolean;
 }
 
 /** The charts the chart screen has shown, so that coming back to it asks the server nothing. */
@@ -462,8 +474,25 @@ function Screens({
   const [compatibilityId, setCompatibilityId] = useState<string | null>(null);
   const [compatibilityChartId, setCompatibilityChartId] = useState<string | null>(null);
   const [reportEntry, setReportEntry] = useState<ReportEntry>({ reportId: null, orderAtOnce: false, justPaid: false });
+  // The year: which one this session has, and what the server last said about it. The card in the cabinet
+  // shows the year of this chart the way the screen last saw it, and the screen opens that year again.
+  const [solarEntry, setSolarEntry] = useState<SolarEntryState>({ solarId: null, orderAtOnce: false });
+  const [solarMemory, setSolarMemory] = useState<SolarMemory | null>(null);
+  /** Every word of the server about the year: the same year, in short, in the cabinet. */
+  const rememberSolar = useCallback((solar: Solar) => {
+    setSolarEntry((current) => ({ ...current, solarId: solar.solar_id }));
+    setSolarMemory({
+      solarId: solar.solar_id,
+      status: solar.status,
+      progress: solar.progress,
+      localStart: solar.return_local,
+      yearStart: solar.solar_year_start,
+    });
+  }, []);
   const route = stack[stack.length - 1] ?? home;
-  const mainTab: MainTab = route === 'settings' ? 'cabinet' : route === 'today' || route === 'ask' ? route : 'map';
+  // The year is opened from the cabinet and belongs to it: the tab keeps its selection, and the
+  // panel of the navigation stays on screen (the screen itself draws none of it).
+  const mainTab: MainTab = route === 'settings' || route === 'solar' ? 'cabinet' : route === 'today' || route === 'ask' ? route : 'map';
   const canGoBack = stack.length > 1;
 
   // What is on screen, for the handlers that must keep their identity across screens.
@@ -619,6 +648,16 @@ function Screens({
     setCompatibilityChartId(chartId);
     setCompatibilityId(null);
     open('compatibility');
+  };
+  /** The year that exists: opened as it is, and asked about again on the screen. */
+  const openSolar = () => {
+    setSolarEntry((current) => ({ ...current, orderAtOnce: false }));
+    open('solar');
+  };
+  /** The tap «Построить»: the screen orders the year at once, and its key makes a second tap one order. */
+  const buildSolar = () => {
+    setSolarEntry((current) => ({ ...current, orderAtOnce: true }));
+    open('solar');
   };
   const openSavedCompatibility = (id: string) => {
     setCompatibilityChartId(null);
@@ -934,6 +973,10 @@ function Screens({
             onOpenCompatibility={openCompatibility}
             onOpenSavedCompatibility={openSavedCompatibility}
             onBuyCompatibility={buyCompatibility}
+            solar={solarMemory}
+            onOpenSolar={openSolar}
+            onBuildSolar={buildSolar}
+            onBuildChart={handleMissing}
             compatibilityCache={compatibilityHistoryCache}
             onCompatibilityCacheChange={setCompatibilityHistoryCache}
             onDeleted={(hadSubscription) => {
@@ -943,6 +986,31 @@ function Screens({
             }}
           />
         );
+      case 'solar': {
+        // The year is counted from the chart the server names for this user, and the right to it is read
+        // from `Me.report_access` by the screen itself: nothing about access is decided here.
+        const solarChartId = me.chart_id ?? null;
+        return (
+          <SolarScreen
+            api={api}
+            keys={keys}
+            me={me}
+            chartId={solarChartId}
+            solarId={solarEntry.solarId}
+            orderAtOnce={solarEntry.orderAtOnce}
+            track={track}
+            telegram={telegram}
+            back={back}
+            supportLink={supportLink}
+            onSolarId={(solarId) => {
+              setSolarEntry((current) => (current.solarId === solarId ? current : { ...current, solarId }));
+            }}
+            onSolar={rememberSolar}
+            onRefreshAccess={refreshMe}
+            onBuildChart={handleMissing}
+          />
+        );
+      }
       case 'consent':
         return (
           <ConsentScreen

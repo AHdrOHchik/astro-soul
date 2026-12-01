@@ -21,6 +21,7 @@ import { CompatQuotaRow } from '../compatibility/CompatQuota';
 import { SubscriptionInfo } from './SubscriptionInfo';
 import { CompatibilityEntry } from '../compatibility/CompatibilityEntry';
 import { CompatibilityHistory, type CompatibilityHistoryCache } from '../compatibility/CompatibilityHistory';
+import { SolarEntry, type SolarMemory } from '../solar/SolarEntry';
 import { useRequest } from '../../hooks/useRequest';
 import { config } from '../../config';
 import { formatMoment } from '../../i18n/format';
@@ -58,6 +59,14 @@ export interface SettingsScreenProps {
   onBuyCompatibility?: (chartId: string) => void;
   compatibilityCache?: CompatibilityHistoryCache | null;
   onCompatibilityCacheChange?: (cache: CompatibilityHistoryCache) => void;
+  /** The year of this chart as this session last saw it; null when it has seen none. */
+  solar?: SolarMemory | null;
+  /** Opens the year that exists. */
+  onOpenSolar?: () => void;
+  /** Opens the year screen, which orders the year at once. */
+  onBuildSolar?: () => void;
+  /** Leads to the birth data: the year is counted from the natal chart. */
+  onBuildChart?: () => void;
   /** The server has deleted everything; the argument is the non-access fact captured when deletion was opened. */
   onDeleted: (hadSubscription: boolean) => void;
 }
@@ -84,6 +93,10 @@ export function SettingsScreen({
   onBuyCompatibility,
   compatibilityCache,
   onCompatibilityCacheChange,
+  solar = null,
+  onOpenSolar,
+  onBuildSolar,
+  onBuildChart,
   onDeleted,
 }: SettingsScreenProps) {
   const titleId = useId();
@@ -141,6 +154,10 @@ export function SettingsScreen({
         onBuyCompatibility={onBuyCompatibility}
         compatibilityCache={compatibilityCache ?? null}
         onCompatibilityCacheChange={onCompatibilityCacheChange}
+        solar={solar}
+        onOpenSolar={onOpenSolar}
+        onBuildSolar={onBuildSolar}
+        onBuildChart={onBuildChart}
         scrollContainer={body}
         onDelete={() => {
           openDeletion(request.data);
@@ -212,11 +229,15 @@ interface SectionsProps {
   onBuyCompatibility?: (chartId: string) => void;
   compatibilityCache: CompatibilityHistoryCache | null;
   onCompatibilityCacheChange?: (cache: CompatibilityHistoryCache) => void;
+  solar: SolarMemory | null;
+  onOpenSolar?: () => void;
+  onBuildSolar?: () => void;
+  onBuildChart?: () => void;
   scrollContainer: { current: HTMLElement | null };
   onDelete: () => void;
 }
 
-function Sections({ me, api, support, telegram, supportLink, track, refreshMe, onOpenDocument, onSubscribe, onOpenAccessCode, onOpenCompatibility, onOpenSavedCompatibility, onBuyCompatibility, compatibilityCache, onCompatibilityCacheChange, scrollContainer, onDelete }: SectionsProps) {
+function Sections({ me, api, support, telegram, supportLink, track, refreshMe, onOpenDocument, onSubscribe, onOpenAccessCode, onOpenCompatibility, onOpenSavedCompatibility, onBuyCompatibility, compatibilityCache, onCompatibilityCacheChange, solar, onOpenSolar, onBuildSolar, onBuildChart, scrollContainer, onDelete }: SectionsProps) {
   const ids = { subscription: useId(), quotas: useId(), documents: useId(), support: useId(), deletion: useId() };
   return (
     <div className={styles.sections}>
@@ -253,6 +274,19 @@ function Sections({ me, api, support, telegram, supportLink, track, refreshMe, o
           <Quotas quotas={me.quotas} api={api} />
         </div>
       </Card>
+
+      {onOpenSolar && onBuildSolar && (
+        // One way into the year, beside compatibility, and never hidden: a card that cannot open the year
+        // says why instead of disappearing.
+        <SolarEntry
+          me={me}
+          chartId={me.chart_id ?? null}
+          solar={solar}
+          onOpen={onOpenSolar}
+          onBuild={onBuildSolar}
+          onBuildChart={onBuildChart}
+        />
+      )}
 
       {onOpenSavedCompatibility && <CompatibilityHistory api={api} onOpen={onOpenSavedCompatibility} chartId={me.chart_id} onBuy={onBuyCompatibility} cache={compatibilityCache} onCacheChange={onCompatibilityCacheChange} scrollContainer={scrollContainer} />}
 

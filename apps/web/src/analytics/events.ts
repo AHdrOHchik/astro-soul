@@ -78,7 +78,8 @@ export type AnalyticsStep =
   | 'ask'
   | 'settings'
   | 'compatibility'
-  | 'access_code';
+  | 'access_code'
+  | 'solar';
 
 /** Request fields the server may reject, as `details.field_errors` names them. */
 const REJECTED_FIELDS = [

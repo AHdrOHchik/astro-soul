@@ -198,6 +198,54 @@ export interface Report {
   pdf_url: string | null;
 }
 
+/** The state of a solar year the server has: building, done, or a failure it did not keep. */
+export type SolarStatus = 'pending' | 'ready' | 'failed';
+export type SolarSection = components['schemas']['Solar']['sections'][number];
+
+/** One of the normalizer's notes about a chapter: technical, never shown to the reader. */
+export type SolarWarning = components['schemas']['Solar']['warnings'][number];
+export const SOLAR_WARNING_CODES = ['trimmed', 'paragraphs', 'repeats', 'format'] as const satisfies readonly SolarWarning['code'][];
+
+/**
+ * The map of the year (contract 1.7.0), as the screens read it.
+ *
+ * A schema of its own, not a `Report`: the year has its own fields (the borders of the solar year, the
+ * return in the local time of the birth place, the caveat about the birth time), and the app takes them
+ * from the server as they are. Nothing here is computed, and nothing is filled in when it is absent.
+ */
+export interface Solar {
+  /** The solar itself (`solar_returns.id`): what `GET /solar/{solar_id}` opens. Not the order. */
+  solar_id: string;
+  /** The order (`reports.id`, `kind = 'solar'`). Several orders can name one solar. */
+  report_id: string;
+  chart_id: string;
+  status: SolarStatus;
+  /** 0…100, the server's number; null when it sent none. Never invented by the app. */
+  progress: number | null;
+  /** The moment of the solar return, UTC, as the server sent it. */
+  solar_year_start: string;
+  solar_year_end: string;
+  /** The same moment in the local time of the birth place, ready-made by the server; null when it sent none. */
+  return_local: string | null;
+  place_label: string | null;
+  /** `false`: the birth time is unknown, and the houses of the year are not to be relied on. */
+  houses_reliable: boolean;
+  /** Facts of the calculation, worded by the server. Shown as they are. */
+  caveats: string[];
+  /** In the order to read them. Always empty unless `is_paid` and `ready`. */
+  sections: SolarSection[];
+  /** The normalizer's notes: for the console in a development build, never for the reader. */
+  warnings: SolarWarning[];
+  /** The server's word that the text is open to this reader. The only thing that opens the chapters. */
+  is_paid: boolean;
+  /** The opening of the first chapter, shown before the purchase; '' when there is none. */
+  teaser: string;
+  created_at: string;
+  ready_at: string | null;
+}
+
+export type SolarRequest = components['schemas']['SolarRequest'];
+
 /** Root of every API path; relative URLs returned by the API (`wheel_url`) resolve against it. */
 export const API_ROOT = '/api/v1/';
 
@@ -220,6 +268,8 @@ const PATHS = {
   ask: '/api/v1/engagement/ask',
   questions: '/api/v1/questions',
   question: '/api/v1/questions/{question_id}',
+  solar: '/api/v1/solar',
+  solarById: '/api/v1/solar/{solar_id}',
   subscriptionCancel: '/api/v1/subscription/cancel',
   notifications: '/api/v1/me/notifications',
   activateCode: '/api/v1/me/activate-code',
@@ -277,6 +327,13 @@ export interface Api {
   orderReport(input: ReportRequest, idempotencyKey: string, signal?: AbortSignal): Promise<Report>;
   /** Where the report stands, and as much of it as the server gives out. */
   getReport(reportId: string, signal?: AbortSignal): Promise<Report>;
+  /**
+   * Orders the map of the year for this chart. The server picks the solar year by its own clock: the
+   * body names the chart and nothing else. `idempotencyKey` makes a repeated order the same order.
+   */
+  createSolar(input: SolarRequest, idempotencyKey: string, signal?: AbortSignal): Promise<Solar>;
+  /** The year the server has for this solar: its progress, or its chapters once it is ready. */
+  getSolar(solarId: string, signal?: AbortSignal): Promise<Solar>;
   createReportPdf(reportId: string, idempotencyKey: string, signal?: AbortSignal): Promise<PdfStatus>;
   getReportPdf(reportId: string, signal?: AbortSignal): Promise<PdfStatus>;
   createShareCard(kind: ShareCardKind, tz: string, signal?: AbortSignal): Promise<ShareCard>;
@@ -534,6 +591,75 @@ function toReport(value: unknown): Report {
   };
 }
 
+const SOLAR_STATUSES = { pending: true, ready: true, failed: true } as const;
+
+/** A status this build does not know is not guessed at: the screen would show the wrong thing with confidence. */
+function isSolarStatus(value: unknown): value is SolarStatus {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(SOLAR_STATUSES, value);
+}
+
+/** The chapters of the year, in the order to read them: the same rules as the chapters of a report. */
+function toSolarSections(value: unknown): SolarSection[] {
+  if (!Array.isArray(value)) return [];
+  const sections: SolarSection[] = [];
+  value.forEach((item: unknown, index) => {
+    if (!isRecord(item) || typeof item.body_md !== 'string' || item.body_md.trim() === '') return;
+    if (typeof item.key !== 'string' || item.key === '' || typeof item.title !== 'string') return;
+    sections.push({
+      key: item.key,
+      title: item.title,
+      body_md: item.body_md,
+      order: typeof item.order === 'number' && Number.isFinite(item.order) ? item.order : index,
+    } as SolarSection);
+  });
+  // The sort is stable: chapters with the same number stay as the server listed them.
+  return sections.sort((left, right) => left.order - right.order);
+}
+
+/**
+ * The year as the server sent it.
+ *
+ * Anything the contract promises and the answer does not carry is a broken answer, not a «maybe»: `solar_id`,
+ * `report_id` and a status this build knows are required. What is a choice of the server (the local time, the
+ * place label, the caveat list) is passed through as it came — the app words none of it itself.
+ */
+function toSolar(value: unknown): Solar {
+  if (!isRecord(value) || typeof value.solar_id !== 'string' || value.solar_id === '') throw invalid();
+  if (typeof value.report_id !== 'string' || value.report_id === '') throw invalid();
+  if (!isSolarStatus(value.status)) throw invalid();
+  const progress = typeof value.progress === 'number' && Number.isFinite(value.progress) ? value.progress : null;
+  const isPaid = value.is_paid === true;
+  const caveats = Array.isArray(value.caveats) ? value.caveats.filter((item: unknown): item is string => typeof item === 'string' && item !== '') : [];
+  const warnings = Array.isArray(value.warnings)
+    ? value.warnings.filter(
+        (item: unknown): item is SolarWarning =>
+          isRecord(item) &&
+          typeof item.section === 'string' &&
+          SOLAR_WARNING_CODES.includes(item.code as (typeof SOLAR_WARNING_CODES)[number]),
+      )
+    : [];
+  return {
+    solar_id: value.solar_id,
+    report_id: value.report_id,
+    chart_id: typeof value.chart_id === 'string' ? value.chart_id : '',
+    status: value.status,
+    progress: progress === null ? null : Math.min(100, Math.max(0, Math.round(progress))),
+    solar_year_start: typeof value.solar_year_start === 'string' ? value.solar_year_start : '',
+    solar_year_end: typeof value.solar_year_end === 'string' ? value.solar_year_end : '',
+    return_local: text(value.return_local) === '' ? null : text(value.return_local),
+    place_label: text(value.place_label) === '' ? null : text(value.place_label),
+    houses_reliable: value.houses_reliable === true,
+    caveats,
+    // Whatever came with an unpaid year goes no further than this line: not to a screen, not to the DOM.
+    sections: isPaid && value.status === 'ready' ? toSolarSections(value.sections) : [],
+    warnings: isPaid ? warnings : [],
+    is_paid: isPaid,
+    teaser: isPaid ? '' : text(value.teaser),
+    created_at: typeof value.created_at === 'string' ? value.created_at : '',
+    ready_at: typeof value.ready_at === 'string' && value.ready_at !== '' ? value.ready_at : null,
+  };
+}
+
 /** The app's name for a focus code of the server; null for anything this build has no label for. */
 function focusOf(code: unknown): ForecastFocus | null {
   if (typeof code !== 'string' || !Object.prototype.hasOwnProperty.call(FOCUS_BY_CODE, code)) return null;
@@ -684,6 +810,16 @@ export function createApi(options: HttpClientOptions): Api {
 
     async getReport(reportId, signal) {
       return toReport(await request<unknown>('GET', PATHS.report.replace('{report_id}', encodeURIComponent(reportId)), { signal }));
+    },
+
+    async createSolar(input, idempotencyKey, signal) {
+      // Safe to repeat after a 5xx: the key makes the second attempt the same order.
+      const headers = { [IDEMPOTENCY_HEADER]: idempotencyKey };
+      return toSolar(await request<unknown>('POST', PATHS.solar, { body: input, headers, signal }));
+    },
+
+    async getSolar(solarId, signal) {
+      return toSolar(await request<unknown>('GET', PATHS.solarById.replace('{solar_id}', encodeURIComponent(solarId)), { signal, cache: 'no-store' }));
     },
 
     async createReportPdf(reportId, idempotencyKey, signal) {
