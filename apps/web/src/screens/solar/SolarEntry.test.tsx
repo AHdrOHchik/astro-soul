@@ -48,6 +48,18 @@ describe('SolarEntry: the way into the year', () => {
     expect(onBuild).toHaveBeenCalledTimes(1);
   });
 
+  it('promises nothing about a year being absent, and says the existing one opens by the same tap', () => {
+    setup();
+
+    // The screen does not know whether a year exists — the server keeps one year per solar year — so the
+    // card says what the tap will do, and not that there is no year.
+    const button = screen.getByRole('button', { name: copy.entryBuild });
+    const note = screen.getByText(copy.entryMaybeExists);
+    expect(note).toBeInTheDocument();
+    // The line about the tap goes under it: the note follows the button in the document.
+    expect(button.compareDocumentPosition(note) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
   it('shows the build of the year with its progress, and opens it', () => {
     const { onOpen } = setup({ solar: memoryOf(solarPending) });
     onOpen.mockClear();

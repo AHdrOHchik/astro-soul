@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Track } from '../../analytics';
-import { failureCodeOf, isAbortError, isApiError, reasonOf, type Api, type ApiErrorCode, type Solar, type SolarStatus } from '../../api';
+import { failureCodeOf, isAbortError, isApiError, type Api, type ApiErrorCode, type Solar, type SolarStatus } from '../../api';
 import type { IdempotencyKeys } from '../../lib/idempotency';
+import { existingYearOf } from './alreadyExists';
 
 /** The kind the idempotency key is kept under, next to `report` and `compat`. */
 const SOLAR_KIND = 'solar';
@@ -122,20 +123,27 @@ export function useSolar({ api, keys, chartId, solarId: knownSolarId, track, onS
       },
       (error: unknown) => {
         if (signal.aborted || isAbortError(error)) return;
-        setRun(null);
-        const reason = isApiError(error) ? reasonOf(error) : null;
-        if (isApiError(error) && error.status === 422 && reason === 'solar_already_exists') {
-          // The year for this solar year exists. Not an error: the app opens the year it knows for this
-          // chart, and where it knows none it says the year is there instead of pretending to open it.
-          if (shownSolar.current !== null) {
+        const existing = existingYearOf(error);
+        if (existing !== null) {
+          // Not a failure of the order: the year for this solar year exists, and iteration 50 names it.
+          // One tap is enough — the year is opened here, without a second order and without spending the
+          // right again; the key of this attempt is not renewed either, because no order was made.
+          setRun(null);
+          const yearId = existing.solarId ?? shownSolar.current;
+          if (yearId !== null) {
+            latest.current.onSolarId?.(yearId);
             setView({ kind: 'loading' });
+            setSolarId(yearId);
+            // The same year may already be on screen: the counter makes the question be asked again.
             setLoads((count) => count + 1);
             return;
           }
-          const status = isApiError(error) && typeof error.details?.status === 'string' ? (error.details.status as SolarStatus) : null;
-          setView({ kind: 'exists', status });
+          // A server before iteration 50 names no year: the screen says the year exists and does not
+          // pretend to open it. No error, no retry, and no invented id out of the order's `report_id`.
+          setView({ kind: 'exists', status: existing.status });
           return;
         }
+        setRun(null);
         if (!isApiError(error)) console.error(error);
         latest.current.track('error_shown', { screen: 'solar', code: failureCodeOf(error) });
         setView({ kind: 'error', error, from: 'order' });

@@ -547,6 +547,11 @@ export const ru = {
     entryLead: 'На год вперёд',
     entryOpen: 'Открыть',
     entryBuild: 'Построить',
+    /**
+     * Under «Построить» while the app does not know whether a year exists: the server makes the year once
+     * per solar year, and an existing one is opened by the same tap. No promise that there is no year.
+     */
+    entryMaybeExists: 'Если год уже собран, он откроется.',
     entryBuilding: (progress: number) => `Собирается: ${String(progress)}%`,
     entryReady: 'Год собран',
     entryFailed: 'Сборка не удалась — можно попробовать снова',
@@ -605,10 +610,15 @@ export const ru = {
     buildChart: 'Построить карту',
     notAvailableTitle: 'Год ещё не наступил',
     notAvailableText: 'Возврат Солнца наступит в твой следующий день рождения — тогда и появится карта года.',
-    /** The year exists already, and this session does not know its id (contract 1.7.0 has no way from an order to a year). */
-    existsTitle: 'Год уже есть',
-    existsPending: 'Карта года на этот год уже собирается. Открой её чуть позже.',
-    existsReady: 'Карта года на этот год уже собрана. Открой её из кабинета.',
+    /**
+     * The year exists already, and this session does not know its id: an older server named no `solar_id`
+     * in `details` (iteration 50). Said as news, not as a failure — and without promising a way in that the
+     * screen cannot give.
+     */
+    existsTitle: 'Карта года на этот год уже есть',
+    existsPending: 'Сейчас она собирается.',
+    existsReady: 'Она уже собрана.',
+    existsNoId: 'Открыть её отсюда не получится: сервер не прислал номер года.',
     /** Something the app cannot name: the server's own words when it has them. */
     orderFailedTitle: 'Не удалось заказать карту года',
     rateLimited: 'Слишком часто, попробуй через минуту.',

@@ -13,9 +13,10 @@ import { useReportAccess } from './lib/reportAccess';
 import type { TermsReload } from './lib/termsReload';
 import { BottomTabs, type MainTab } from './components/BottomTabs';
 import { DailyForecastScreen } from './screens/DailyForecastScreen';
-import { QuestionsScreen } from './screens/QuestionsScreen';
+import { QuestionsScreen, type QuestionsHistoryCache } from './screens/QuestionsScreen';
 import type { CompatibilityHistoryCache } from './screens/compatibility/CompatibilityHistory';
-import type { HistoryPageCache } from './lib/history-pagination';
+import { keepablePage, type HistoryPageCache } from './lib/history-pagination';
+import { onReturnToScreen } from './lib/return-to-screen';
 import { BirthDateScreen } from './screens/BirthDateScreen';
 import { BirthPlaceScreen } from './screens/BirthPlaceScreen';
 import { BirthTimeScreen } from './screens/BirthTimeScreen';
@@ -461,6 +462,19 @@ function Screens({
     setQuestionHistoryCache(null);
     setCompatibilityHistoryCache(null);
   }, [tabChartId]);
+  // A page is remembered only when it has something on it: an empty answer may be shown, and the next visit
+  // asks the server instead of reading «Всего: 0» from a moment when there was nothing to read (round 51).
+  const keepQuestionPage = useCallback((page: QuestionsHistoryCache) => {
+    setQuestionHistoryCache(keepablePage(page));
+  }, []);
+  const keepCompatibilityPage = useCallback((page: CompatibilityHistoryCache) => {
+    setCompatibilityHistoryCache(keepablePage(page));
+  }, []);
+  // Coming back to the app is not a reason to trust a page from before it: both lists are asked again.
+  useEffect(() => onReturnToScreen(() => {
+    setQuestionHistoryCache(null);
+    setCompatibilityHistoryCache(null);
+  }), []);
   const dailyContext = `${tabChartId ?? ''}:${String(me.entitlements.is_active)}`;
   const rememberDailyForecast = useCallback((day: ForecastDay | null) => {
     setKnownDailyForecast(day === null ? null : { context: dailyContext, day });
@@ -897,7 +911,7 @@ function Screens({
             now={clock} onKnown={rememberDailyForecast} onBuildChart={handleMissing} onChartGone={handleChartGone}
             onSubscribe={canSubscribe ? openSubscriptions : undefined} scroll={dailyScroll} track={track} />
         );
-        return (<QuestionsScreen api={api} telegram={telegram} subscribed={me.entitlements.is_active && chartId !== null} chartAvailable={chartId !== null} onSubscribe={canSubscribe ? openSubscriptions : undefined} onBuildChart={handleMissing} onChartGone={handleChartGone} scroll={questionScroll} cache={questionHistoryCache} onCacheChange={setQuestionHistoryCache}/>);
+        return (<QuestionsScreen api={api} telegram={telegram} subscribed={me.entitlements.is_active && chartId !== null} chartAvailable={chartId !== null} onSubscribe={canSubscribe ? openSubscriptions : undefined} onBuildChart={handleMissing} onChartGone={handleChartGone} scroll={questionScroll} cache={questionHistoryCache} onCacheChange={keepQuestionPage}/>);
       }
       case 'report':
         // Not reachable without a chart; if it ever is, the screen under this one is the place to be.
@@ -978,7 +992,7 @@ function Screens({
             onBuildSolar={buildSolar}
             onBuildChart={handleMissing}
             compatibilityCache={compatibilityHistoryCache}
-            onCompatibilityCacheChange={setCompatibilityHistoryCache}
+            onCompatibilityCacheChange={keepCompatibilityPage}
             onDeleted={(hadSubscription) => {
               setQuestionHistoryCache(null);
               setCompatibilityHistoryCache(null);

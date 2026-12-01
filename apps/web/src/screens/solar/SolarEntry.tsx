@@ -70,6 +70,9 @@ export function SolarEntry({ me, chartId, solar, onOpen, onBuild, onBuildChart }
     note = copy.entryNoAccessText;
   } else if (solar === null) {
     status = copy.entryLead;
+    // The card does not know whether the year exists — the server keeps one year per solar year, and the
+    // same tap opens an existing one. So it promises nothing about the year being absent.
+    note = copy.entryMaybeExists;
     action = { label: copy.entryBuild, onClick: onBuild };
   } else if (solar.status === 'pending') {
     status = copy.entryBuilding(solar.progress ?? 0);
@@ -88,8 +91,8 @@ export function SolarEntry({ me, chartId, solar, onOpen, onBuild, onBuildChart }
         {copy.entryTitle}
       </h2>
       <p className={styles.status}>{status}</p>
-      {note !== null && <p className={styles.note}>{note}</p>}
       {action !== null && <Button onClick={action.onClick}>{action.label}</Button>}
+      {note !== null && <p className={styles.note}>{note}</p>}
     </Card>
   );
 }

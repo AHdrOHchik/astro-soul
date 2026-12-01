@@ -14,6 +14,7 @@ export {
   serverTextOf,
   type ApiErrorCode,
   type FieldError,
+  type Problem,
 } from './errors';
 
 /*
