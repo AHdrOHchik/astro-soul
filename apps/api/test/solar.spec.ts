@@ -344,6 +344,26 @@ describe('заказ года', () => {
 
     await readSolar(accepted.body.solar_id as string, OTHER_USER).expect(404);
   });
+
+  it('solar_id — это соляр, а не заказ: по report_id маршрут не открывается', async () => {
+    const chartId = await buildChart();
+    await giveGrant();
+    const accepted = await orderSolar(chartId).expect(202);
+
+    // Один солярный год — один соляр, но заказов на него могло быть
+    // несколько (провал и бесплатная пересборка). Поэтому в пути стоит
+    // `solar_returns.id`, а не `reports.id`: иначе после пересборки старая
+    // ссылка вела бы на провалившийся заказ.
+    expect(accepted.body.solar_id).not.toBe(accepted.body.report_id);
+
+    const byReport = await readSolar(accepted.body.report_id as string);
+    expect(byReport.status).toBe(404);
+    expect(byReport.body.details?.reason).toBe('solar_not_found');
+
+    const bySolar = await readSolar(accepted.body.solar_id as string).expect(200);
+    expect(bySolar.body.solar_id).toBe(accepted.body.solar_id);
+    expect(bySolar.body.report_id).toBe(accepted.body.report_id);
+  });
 });
 
 describe('соляр как расчёт', () => {

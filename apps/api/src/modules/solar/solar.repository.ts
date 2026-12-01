@@ -179,14 +179,6 @@ export class SolarRepository {
     );
   }
 
-  async owned(id: string, userId: string): Promise<SolarReportRow | null> {
-    return this.db.queryOne<SolarReportRow>(
-      `SELECT ${REPORT_COLUMNS} FROM reports
-        WHERE id = $1 AND user_id = $2 AND kind = 'solar'`,
-      [id, userId],
-    );
-  }
-
   async findByIdempotencyKey(userId: string, key: string): Promise<SolarReportRow | null> {
     return this.db.queryOne<SolarReportRow>(
       `SELECT ${REPORT_COLUMNS} FROM reports

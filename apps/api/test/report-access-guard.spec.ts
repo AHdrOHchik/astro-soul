@@ -125,7 +125,10 @@ describe('report_access: одна сборка, одно решение', () => 
     const contract = readFileSync(join(__dirname, '../../../api.openapi.yaml'), 'utf8');
 
     // Необязательность — требование round45: старый клиент живёт без поля.
-    expect(contract).toMatch(/^ {2}version: 1\.6\.19$/mu);
+    // Версия здесь фиксируется намеренно: тест сверяет, что поле описано в
+    // **той** редакции контракта, которую привёз round45, а не «где-то есть».
+    // 1.7.0 (round48) привёз карту года; `Me.report_access` при этом не менялся.
+    expect(contract).toMatch(/^ {2}version: 1\.7\.0$/mu);
     const meSchema = /report_access:\s+\$ref: '#\/components\/schemas\/ReportAccess'/u;
     expect(contract).toMatch(meSchema);
   });

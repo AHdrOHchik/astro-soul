@@ -362,10 +362,28 @@ export class SolarService {
 
   async get(auth: VerifiedInitData, solarId: string): Promise<SolarView> {
     const userId = this.users.userIdFor(auth.telegramUserId);
-    const report = await this.repo.owned(solarId, userId);
 
-    if (report === null) {
-      throw notFound({ message: 'Такой карты года нет. Обнови приложение', reason: 'solar_not_found' });
+    // Идентификатор в пути — соляр (`solar_returns.id`), а не заказ. Солярный
+    // год на карту один, а заказов на него могло быть несколько (провал и
+    // бесплатная пересборка); «какой именно заказ показывать» — дело сервера,
+    // и это последний. `solar_id` в ответе — тот же самый соляр, поэтому
+    // ссылка из ответа всегда открывается этим маршрутом.
+    const solar = await this.repo.solarById(solarId);
+    if (solar === null) {
+      throw notFound({
+        message: 'Такой карты года нет. Обнови приложение',
+        ...reasonOptions('solar_not_found'),
+      });
+    }
+
+    const report = await this.repo.reportForSolar(solar.id);
+
+    // Чужой соляр неотличим от несуществующего — как и чужая карта.
+    if (report === null || report.user_id !== userId) {
+      throw notFound({
+        message: 'Такой карты года нет. Обнови приложение',
+        ...reasonOptions('solar_not_found'),
+      });
     }
 
     const access = await this.access.reportAccess(userId, {
@@ -375,9 +393,6 @@ export class SolarService {
     // Границы года и оговорка про дома живут в `solar_returns`: без этой
     // строки ответ читался бы как «домов нет», а не «дома посчитаны, но
     // опираться на них нельзя».
-    const solar =
-      report.solar_return_id === null ? undefined : ((await this.repo.solarById(report.solar_return_id)) ?? undefined);
-
     return this.view(report, access.available, solar);
   }
 
@@ -828,7 +843,7 @@ export class SolarService {
     }
 
     return {
-      solar_id: report.id,
+      solar_id: solar?.id ?? report.solar_return_id ?? '',
       report_id: report.id,
       chart_id: report.chart_id,
       type: 'solar',

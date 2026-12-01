@@ -59,6 +59,28 @@
 - Год, который сейчас идёт, выбирают часы сервера (`year`, затем `year−1`);
   у человека без единого завершённого возврата — `422 solar_not_available`.
 
+**Идентификаторы ответа (правка по ревью контракта)**
+
+- `GET /solar/{solar_id}` принимает **соляр** (`solar_returns.id`), а не заказ.
+  Солярный год на карту один, а заказов на него могло быть несколько (провал
+  и бесплатная пересборка), и «какой заказ показывать» — дело сервера: он
+  отдаёт последний. `Solar.solar_id` — тот же соляр, `Solar.report_id` —
+  заказ; ссылка из `POST` открывается этой ручкой сколько угодно раз, а
+  подстановка `report_id` в путь даёт `404` (проверено тестом).
+- `404` от `GET /solar/{solar_id}` теперь несёт `details.reason =
+  solar_not_found`: `notFound({reason})` клал причину только в лог, и клиент
+  не мог отличить «года нет» от «страницы нет».
+
+**Починка, найденная в CI (вне объёма итерации)**
+
+- `apps/api/test/questions.spec.ts` падал на повторном прогоне в CI:
+  `quota.used = 0` при только что списанной попытке. Причина не в тесте:
+  `markFailed` и `refundQuota` шли двумя запросами, и между ними вопрос уже
+  `failed`, а попытка ещё списана — следующий вопрос успевал списать новую,
+  после чего прилетал возврат предыдущей. Теперь это одна транзакция
+  (`QuestionsRepository.failAndRefund`, один запрос с CTE), `markFailed` у вопросов удалён:
+  второго пути записи того же состояния больше нет.
+
 **Документация**: `docs/SOLAR.md` (определение, точность, место, хранение,
 коды), раздел про год в `docs/REPORT-ACCESS.md`, запись в `CHANGELOG.md`,
 QA-отчёт `docs/qa/reports/round48-solar.md`.
@@ -68,13 +90,15 @@ QA-отчёт `docs/qa/reports/round48-solar.md`.
 - `packages/astro`: `pytest` — **146 passed** (было 118, добавлено 28),
   `ruff check .` — чисто. Новые файлы: `tests/test_solar.py`,
   `tests/test_solar_service.py`.
-- API на **реальном Postgres 19**: полный прогон — **84 файла / 1163 теста**,
-  все зелёные. Новый файл `apps/api/test/solar.spec.ts` — 13 тестов: 402 без права, 202 и `consumed_at` ровно один раз, `422
-solar_already_exists` без второй строки, тот же ключ → тот же заказ,
-  `chart_required`/`chart_not_found`/`solar_not_found`, одна строка
-  `solar_returns` с долготами из карты, неизвестное время → `houses_reliable:
-false` + оговорка в тексте, провал → `failed` + право вернулось + бесплатная
-  пересборка.
+- API на **реальном Postgres 19**: полный прогон — **84 файла / 1164 теста**,
+  все зелёные. Новый файл `apps/api/test/solar.spec.ts` — 14 тестов: 402 без
+  права, 202 и `consumed_at` ровно один раз, `422 solar_already_exists` без
+  второй строки, тот же ключ → тот же заказ,
+  `chart_required`/`chart_not_found`/`solar_not_found`, гонка двух заказов в
+  одном году (один `202`, один `422`, одна строка `reports`), `solar_id ≠
+  report_id` и `GET` по `report_id` → `404`, одна строка `solar_returns` с
+  долготами из карты, неизвестное время → `houses_reliable: false` + оговорка
+  в тексте, провал → `failed` + право вернулось + бесплатная пересборка.
 - `tsc --noEmit` (api) — 0 ошибок; `eslint . --max-warnings=0` — 0 ошибок.
 - Правило «одна дверь» не нарушено: `report-access-guard.spec.ts` дополнен
   `modules/solar/solar.service.ts` — год спрашивает `reportAccess`, а не свою
@@ -104,12 +128,24 @@ false` + оговорка в тексте, провал → `failed` + прав�
 
 ## Контракт
 
-Предлагаемая версия: **1.7.0** (новые маршруты и новые коды — минор, не патч).
+**Сделано: `api.openapi.yaml` поднят с 1.6.19 до 1.7.0** (новые маршруты и
+новые коды — минор, не патч). Правки в файле:
 
-В `api.openapi.yaml` добавить:
+- `POST /api/v1/solar` и `GET /api/v1/solar/{solar_id}` в `paths:`;
+- схемы `SolarRequest` и `Solar`, тег `solar`;
+- абзац 1.7.0 в `info.description` и новые причины в описании
+  `Problem.details.reason`;
+- `schema.gen.d.ts` перегенерированы в `apps/admin` и `apps/web`,
+  `packages/shared/src/contracts/generated.ts` — тоже (`gen:contracts`);
+- `FALLBACK_CONTRACT_VERSION` в `apps/admin/src/env.ts` поднят до `1.7.0`:
+  тест `routes.contract.test.ts` сверяет версию в шапке контракта с версией,
+  которую показывает панель, и без этого падал бы.
+
+Ниже — то, что в контракте теперь сказано словами (и что проверять при
+ревью контракта):
 
 1. **`POST /api/v1/solar`** — заголовок `Idempotency-Key` обязателен; тело
-   `SolarOrderRequest { chart_id: uuid }`; ответ `202` — `Solar` (ниже).
+   `SolarRequest { chart_id: uuid }`; ответ `202` — `Solar` (ниже).
    Ошибки: `402` (`report_not_paid`, `report_grant_settled`), `422`
    (`chart_required`, `chart_not_found`, `solar_already_exists`,
    `solar_not_available`, `solar_request_invalid`), `503`

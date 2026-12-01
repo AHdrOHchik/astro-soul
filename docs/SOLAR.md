@@ -80,10 +80,18 @@ UNIQUE (chart_id, solar_year_start)
 
 ## Маршруты
 
+Контракт — `api.openapi.yaml` **1.7.0**: маршруты, схема `Solar` и новые причины
+описаны там, здесь — только смысл.
+
 ```
-POST /api/v1/solar          (Idempotency-Key обязателен)  → 202
-GET  /api/v1/solar/{id}                                    → 200
+POST /api/v1/solar                (Idempotency-Key обязателен)  → 202
+GET  /api/v1/solar/{solar_id}                                    → 200
 ```
+
+`{solar_id}` — **соляр** (`solar_returns.id`), а не заказ: солярный год на карту
+один, а заказов на него могло быть несколько (провал и бесплатная пересборка).
+В ответе поэтому два идентификатора: `solar_id` (тот, что в пути) и `report_id`
+(заказ). Подставить `report_id` в путь нельзя — это `404`.
 
 Заказ отвечает `202` и телом карты года; готовность — тем же `GET`, что и у
 разбора: `status: pending | ready | failed`, главы в `sections` только при
@@ -102,6 +110,7 @@ GET  /api/v1/solar/{id}                                    → 200
 | брейкер открыт                  | `503 solar_breaker_open`                         |
 | модель не смогла собрать текст  | `200`, `status: failed`                          |
 | чужой/несуществующий год        | `404 solar_not_found`                            |
+| в пути не uuid                  | `422` (`VALIDATION_FAILED`)                      |
 
 Повтор с тем же `Idempotency-Key` возвращает **тот же** заказ при любом статусе.
 Повтор другим ключом в том же солярном году — `422 solar_already_exists`, а не

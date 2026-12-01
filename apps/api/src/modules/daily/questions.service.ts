@@ -285,13 +285,17 @@ export class QuestionsService {
       });
     } catch (error) {
       const reason = this.errorCodeOf(error);
-      await this.repo.markFailed(row.id, reason);
       // Неудача не стоит человеку попытки: квота возвращается тем же движением,
       // что списывалась. Иначе три сбоя подряд означали бы «вопросы кончились»
       // при нуле ответов — и `failed` приходилось бы показывать в истории,
       // чтобы это было хоть как-то объяснимо. Решение владельца (1.6.7)
       // обратное: `failed` не показываем, значит и платить за него нельзя.
-      await this.repo.refundQuota(userId, row.local_date);
+      //
+      // Статус и возврат пишутся **одной транзакцией**: иначе между ними есть
+      // окно, в котором вопрос уже `failed`, а попытка ещё списана, и
+      // следующий вопрос человека получал бы списание с последующим чужим
+      // возвратом (квитанция `quota.used = 0` при только что взятой единице).
+      await this.repo.failAndRefund(row.id, userId, row.local_date, reason);
       // Текст вопроса в лог не идёт — правило 1.6.6 действует и на сбоях.
       this.logger.warn('question_failed', {
         question_hash: row.question_hash,
