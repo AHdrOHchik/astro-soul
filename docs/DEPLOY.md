@@ -249,11 +249,12 @@ curl -fsS http://127.0.0.1:8081/api/v1/health   # проверить тело: s
 
 ## Известные зазоры
 
-- **Б-5 (Postgres tuning):** `shared_buffers`, `work_mem`, `max_connections`
-  остаются дефолтными. Это настройка сервера (память конкретной VPS), в
-  репозитории её менять нельзя — иначе значение «на глаз» уедет на все стенды.
-  Задача деплоя: после замера `pg_stat_statements` выставить параметры и
-  записать их в `/etc/astro-soul/postgres.env`, который читает compose.
+- **Б-5 (Postgres tuning):** параметры `shared_buffers=256MB`, `work_mem=8MB`,
+  `effective_cache_size=768MB`, `max_connections=60` заданы в
+  `docker-compose.prod.yml` (едут с репозиторием и переживают переезд сервера;
+  в `host-edge.yml` их не держим — файл host-specific и теряется). Значения
+  рассчитаны на VPS с лимитом памяти 512M; при замене сервера — пересмотреть
+  по замерам `pg_stat_statements` и поменять здесь же.
 - **Б-8 (`X-Forwarded-For`):** в репозитории `proxy_set_header
   X-Forwarded-For $remote_addr` (перезапись, а не дописывание). Если перед
   контейнером появится ещё один прокси (CDN/балансировщик), доверенных
