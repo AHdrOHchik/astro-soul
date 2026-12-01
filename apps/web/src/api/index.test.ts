@@ -765,3 +765,86 @@ describe('getForecast: the focus under the names the app gives the codes of the 
     expect(await focusOf(code)).toBeNull();
   });
 });
+
+describe('solar: the map of the year (contract 1.7.0)', () => {
+  const SOLAR = '00000000-0000-4000-8000-00000000c1a5';
+  const body = {
+    solar_id: SOLAR,
+    report_id: '00000000-0000-4000-8000-00000000c1a6',
+    chart_id: 'c-1',
+    type: 'solar',
+    status: 'ready',
+    progress: 100,
+    solar_year_start: '2026-05-17T04:12:00Z',
+    solar_year_end: '2027-05-17T10:05:00Z',
+    return_local: '17 мая 2026 г., 07:12',
+    place_label: 'Казань, RU',
+    houses_reliable: true,
+    caveats: ['Соляр считается по натальной долготе.'],
+    sections: [
+      { key: 'year_work', title: 'Работа', body_md: 'Вторая.', order: 1 },
+      { key: 'year_core', title: 'Соляр', body_md: 'Первая.', order: 0 },
+    ],
+    warnings: [{ section: 'year_core', code: 'trimmed' }],
+    is_paid: true,
+    created_at: '2026-11-15T10:00:00Z',
+    ready_at: '2026-11-15T10:05:00Z',
+  };
+
+  it('orders with the chart in the body and the key in the header, and reads the year the server made', async () => {
+    const { api, fetchMock } = setup();
+    fetchMock.mockResolvedValue(json(202, { ...body, status: 'pending', progress: 0, sections: [] }));
+
+    await expect(api.createSolar({ chart_id: 'c-1' }, 'key-solar-1')).resolves.toMatchObject({ solar_id: SOLAR, status: 'pending', sections: [] });
+
+    const [url, init] = fetchMock.mock.calls[0] ?? [];
+    expect([url, init?.method, init?.body]).toEqual(['/api/v1/solar', 'POST', JSON.stringify({ chart_id: 'c-1' })]);
+    expect(new Headers(init?.headers).get('Idempotency-Key')).toBe('key-solar-1');
+  });
+
+  it('asks for the year by its own id, and reads the chapters in the order to read them', async () => {
+    const { api, fetchMock } = setup();
+    fetchMock.mockResolvedValue(json(200, body));
+
+    const solar = await api.getSolar(SOLAR);
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(`/api/v1/solar/${SOLAR}`);
+    expect(solar.sections.map((section) => section.key)).toEqual(['year_core', 'year_work']);
+    // The borders are the server's words, and the local wording is not recomputed from the UTC moment.
+    expect(solar).toMatchObject({ return_local: '17 мая 2026 г., 07:12', place_label: 'Казань, RU', houses_reliable: true, teaser: '' });
+    expect(solar.caveats).toEqual(['Соляр считается по натальной долготе.']);
+    expect(solar.warnings).toEqual([{ section: 'year_core', code: 'trimmed' }]);
+  });
+
+  it('keeps the chapters of an unpaid year off the model: the server has not given them out', async () => {
+    const { api, fetchMock } = setup();
+    fetchMock.mockResolvedValue(json(200, { ...body, is_paid: false, teaser: 'Начало первой главы.' }));
+
+    const solar = await api.getSolar(SOLAR);
+
+    expect(solar.sections).toEqual([]);
+    expect(solar.teaser).toBe('Начало первой главы.');
+  });
+
+  it.each([
+    ['no solar id', { ...body, solar_id: undefined }],
+    ['no report id', { ...body, report_id: '' }],
+    ['a status this build does not know', { ...body, status: 'assembling' }],
+  ])('does not take an answer with %s for a year', async (_name, answer) => {
+    const { api, fetchMock } = setup();
+    fetchMock.mockResolvedValue(json(200, answer));
+    await expect(api.getSolar(SOLAR)).rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
+  });
+
+  it('forgets a chapter without a text and keeps the progress inside its bounds', async () => {
+    const { api, fetchMock } = setup();
+    fetchMock.mockResolvedValue(
+      json(200, { ...body, progress: 140, sections: [{ key: 'year_core', title: 'Соляр', body_md: '  ', order: 0 }] }),
+    );
+
+    const solar = await api.getSolar(SOLAR);
+
+    expect(solar.sections).toEqual([]);
+    expect(solar.progress).toBe(100);
+  });
+});

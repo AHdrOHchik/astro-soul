@@ -1,0 +1,303 @@
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Me, Solar } from '../../api';
+import type { IdempotencyKeys } from '../../lib/idempotency';
+import { ru } from '../../i18n/ru';
+import {
+  apiError,
+  chart,
+  fakeAnalytics,
+  fakeApi,
+  fakeKeys,
+  fakeTelegram,
+  meAllAccess,
+  setupUser,
+  SOLAR_ID,
+  solarFailed,
+  solarNoBirthTime,
+  solarPending,
+  solarReady,
+  solarSections,
+} from '../../test/fixtures';
+import { SolarScreen, type SolarScreenProps } from './SolarScreen';
+import { SOLAR_POLL_DELAYS_MS } from './useSolar';
+
+const copy = ru.solar;
+
+interface SetupOptions {
+  api?: ReturnType<typeof fakeApi>;
+  /** What every answer about the year is; a ready year by default. */
+  answer?: Solar;
+  /** `Me` as the server sent it; a subscriber by default: the year is open for any chart. */
+  me?: Me;
+  props?: Partial<SolarScreenProps>;
+  /** The keys as the app keeps them: across two mounts, a year already taken must not be ordered again. */
+  keys?: IdempotencyKeys;
+  /** A clock only the test moves: for the tests that count the questions to the millisecond. */
+  manualClock?: boolean;
+}
+
+function setup({ api = fakeApi(), answer, me = meAllAccess, props, keys = fakeKeys(), manualClock = false }: SetupOptions = {}) {
+  if (answer !== undefined) api.getSolar.mockResolvedValue(answer);
+  const telegram = fakeTelegram();
+  const analytics = fakeAnalytics();
+  const user = setupUser({ manual: manualClock });
+  const view = render(
+    <SolarScreen
+      api={api}
+      keys={keys}
+      me={me}
+      chartId={chart.chart_id}
+      solarId={null}
+      orderAtOnce={false}
+      track={analytics.track}
+      telegram={telegram}
+      supportLink=""
+      {...props}
+    />,
+  );
+  return { api, telegram, analytics, keys, user, ...view };
+}
+
+/** Lets the clock run for `ms`, and the answers that follow it arrive. */
+const pass = async (ms: number) => {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+};
+
+const build = () => screen.getByRole('button', { name: copy.build });
+
+beforeEach(() => {
+  // Every test starts on the real clock: the timers of the one before it are not its own.
+  vi.useRealTimers();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe('SolarScreen: ordering the year', () => {
+  it('sends the same Idempotency-Key when the order is repeated, and keeps a new one after the year was taken', async () => {
+    const api = fakeApi();
+    // The first two attempts are lost on the way: the screen offers to repeat, and a repeat is the same order.
+    api.createSolar.mockRejectedValueOnce(apiError('NETWORK', { status: 0 })).mockRejectedValueOnce(apiError('TIMEOUT', { status: 0 }));
+    const keys = fakeKeys();
+    const { user } = setup({ api, keys });
+
+    await user.click(build());
+    expect(api.createSolar).toHaveBeenCalledTimes(1);
+    const [firstBody, firstKey] = api.createSolar.mock.calls[0] ?? [];
+    expect(firstBody).toEqual({ chart_id: chart.chart_id });
+    expect(firstKey).toEqual(expect.any(String));
+    // The key the app holds for this chart is the one it just sent.
+    expect(keys.current(chart.chart_id, 'solar')).toBe(firstKey);
+
+    await user.click(screen.getByRole('button', { name: copy.retry }));
+    expect(api.createSolar).toHaveBeenCalledTimes(2);
+    // The same key: a double tap or a lost answer must not become a second year.
+    expect(api.createSolar.mock.calls[1]?.[1]).toBe(firstKey);
+
+    // The attempt that went through: the year is taken, and the next order is another product.
+    await user.click(screen.getByRole('button', { name: copy.retry }));
+    expect(api.createSolar).toHaveBeenCalledTimes(3);
+    expect(api.createSolar.mock.calls[2]?.[1]).toBe(firstKey);
+    // The screen switched to the year the order made, not to one of its own making.
+    expect(api.getSolar.mock.calls[0]?.[0]).toBe(solarPending.solar_id);
+
+    // After a year is taken the kept key is gone: the next year cannot be ordered under it.
+    expect(keys.current(chart.chart_id, 'solar')).not.toBe(firstKey);
+  });
+
+  it('treats `solar_already_exists` as news, not as an error, and never turns a report id into a year id', async () => {
+    const api = fakeApi();
+    api.createSolar.mockRejectedValueOnce(
+      apiError('VALIDATION_FAILED', {
+        status: 422,
+        serverMessage: 'Карта года на этот год уже есть',
+        details: { reason: 'solar_already_exists', report_id: 'report-of-the-year', status: 'pending' },
+      }),
+    );
+    const { user } = setup({ api });
+
+    await user.click(build());
+
+    expect(await screen.findByRole('heading', { level: 2, name: copy.existsTitle })).toBeInTheDocument();
+    expect(screen.getByText(copy.existsPending)).toBeInTheDocument();
+    // Not a failure: nothing is announced as an error, and no order failure is named.
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText(copy.orderFailedTitle)).not.toBeInTheDocument();
+    // The contract gives a report id here, and a year is opened by its own id: the app asks for no year it made up.
+    expect(api.getSolar).not.toHaveBeenCalled();
+  });
+
+  it('shows the year as unavailable when the right is not there, without a price and without an alarm', async () => {
+    const api = fakeApi();
+    api.createSolar.mockRejectedValueOnce(
+      apiError('PAYMENT_REQUIRED', { status: 402, details: { reason: 'report_not_paid' } }),
+    );
+    const { user } = setup({ api });
+
+    await user.click(build());
+
+    expect(await screen.findByRole('heading', { level: 2, name: copy.noAccessTitle })).toBeInTheDocument();
+    expect(screen.getByText(copy.noAccessText)).toBeInTheDocument();
+    // Calm: no error is announced, and no price is invented for a product the catalogue does not sell.
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText(/₽|звёзд|купить/i)).not.toBeInTheDocument();
+  });
+
+  it('says a closed breaker is temporary, and waits for the tap instead of retrying on its own', async () => {
+    const api = fakeApi();
+    api.createSolar.mockRejectedValueOnce(
+      apiError('UPSTREAM_LLM', { status: 503, details: { reason: 'solar_breaker_open', retry_after_ms: 900_000 } }),
+    );
+    const { user } = setup({ api });
+
+    await user.click(build());
+    expect(await screen.findByRole('heading', { level: 2, name: copy.breakerTitle })).toBeInTheDocument();
+
+    // No loop: the app asks nothing more by itself, however long the screen stays open.
+    await pass(60_000);
+    expect(api.createSolar).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('SolarScreen: the year being built', () => {
+  it('offers to build the year again after a failure, and it is a new order', async () => {
+    const api = fakeApi();
+    api.createSolar.mockResolvedValue(solarPending);
+    const { user } = setup({ api, answer: solarFailed, props: { solarId: SOLAR_ID } });
+
+    expect(await screen.findByRole('heading', { level: 2, name: copy.failedTitle })).toBeInTheDocument();
+    expect(screen.getByText(copy.failedText)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: copy.retry }));
+
+    expect(api.createSolar).toHaveBeenCalledTimes(1);
+    // The right came back with the failure: the rebuild is asked for with a new key, and it is free.
+    expect(api.createSolar.mock.calls[0]?.[0]).toEqual({ chart_id: chart.chart_id });
+    expect(await screen.findByRole('heading', { level: 2, name: copy.pendingTitle })).toBeInTheDocument();
+  });
+});
+
+  it('shows the server\'s progress and asks at most once per cycle, stopping when the year is ready', async () => {
+    const api = fakeApi();
+    api.createSolar.mockResolvedValueOnce({ ...solarPending, progress: 20 });
+    api.getSolar
+      // The first two answers bring the same thing: the pause between questions grows.
+      .mockResolvedValueOnce({ ...solarPending, progress: 60 })
+      .mockResolvedValueOnce({ ...solarPending, progress: 60 })
+      .mockResolvedValue(solarReady);
+    setup({ api, manualClock: true });
+    const asked = () => api.getSolar.mock.calls.length;
+
+    // A clock only the test moves: every answer needs a tick of its own.
+    await pass(0);
+    fireEvent.click(screen.getByRole('button', { name: copy.build }));
+    await pass(0);
+    await pass(0);
+
+    expect(api.createSolar).toHaveBeenCalledTimes(1);
+    // The order said `pending`: the server's progress is on screen, not a spinner of the app's own.
+    expect(screen.getByRole('heading', { level: 2, name: copy.pendingTitle })).toBeInTheDocument();
+    expect(screen.getByRole('progressbar', { name: copy.progressLabel })).toHaveAttribute('value', '60');
+    // The year is the one the server named, and the first question about it has already been asked.
+    expect(api.getSolar.mock.calls[0]?.[0]).toBe(SOLAR_ID);
+    expect(asked()).toBe(1);
+
+    // Not a millisecond early, and not one question at a time more than the pause allows.
+    await pass(SOLAR_POLL_DELAYS_MS[0] - 1);
+    expect(asked()).toBe(1);
+    await pass(1);
+    await pass(0);
+    expect(asked()).toBe(2);
+
+    // Nothing new came back: the pause doubles, and it never goes past ten seconds.
+    await pass(SOLAR_POLL_DELAYS_MS[1] - 1);
+    expect(asked()).toBe(2);
+    await pass(1);
+    await pass(0);
+    expect(asked()).toBe(3);
+    expect(SOLAR_POLL_DELAYS_MS[2]).toBe(10_000);
+
+    // The last answer is `ready`: the questions stop, and they do not start again.
+    expect(screen.getByRole('heading', { level: 2, name: solarSections[0]?.title ?? '' })).toBeInTheDocument();
+    const final = asked();
+    await pass(SOLAR_POLL_DELAYS_MS[2] * 10);
+    expect(asked()).toBe(final);
+    expect(api.createSolar).toHaveBeenCalledTimes(1);
+  });
+
+describe('SolarScreen: the year that is ready', () => {
+  it('shows the borders the server sent, in the time of the birth place, and not the UTC moment', async () => {
+    const { unmount } = setup({ answer: solarReady, props: { solarId: SOLAR_ID } });
+
+    expect(await screen.findByText(solarReady.return_local ?? '')).toBeInTheDocument();
+    expect(screen.getByText(solarReady.place_label ?? '')).toBeInTheDocument();
+    // The UTC moment the server also sent is not what the reader is shown.
+    expect(screen.queryByText(solarReady.solar_year_start)).not.toBeInTheDocument();
+
+    // The screen is drawn from the answer, not from a copy of it: another answer is another screen.
+    unmount();
+    const other: Solar = { ...solarReady, return_local: '18 мая 2027 г., 09:40', place_label: 'Тбилиси, GE' };
+    setup({ answer: other, props: { solarId: SOLAR_ID } });
+
+    expect(await screen.findByText('18 мая 2027 г., 09:40')).toBeInTheDocument();
+    expect(screen.queryByText(solarReady.return_local ?? '')).not.toBeInTheDocument();
+  });
+
+  it('warns that the houses are limited when the birth time is unknown, and keeps the caveats', async () => {
+    setup({ answer: solarNoBirthTime, props: { solarId: SOLAR_ID } });
+
+    expect(await screen.findByText(new RegExp(copy.housesText, 'u'))).toBeInTheDocument();
+    for (const caveat of solarNoBirthTime.caveats) {
+      expect(screen.getByText(caveat)).toBeInTheDocument();
+    }
+    // Noticeable and calm: it is next to the borders of the year, and it is not an error.
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('renders the five chapters in the server\'s order and keeps the technical warnings off the screen', async () => {
+    const withWarnings: Solar = {
+      ...solarReady,
+      warnings: [{ section: 'year_core', code: 'trimmed' }],
+    };
+    setup({ answer: withWarnings, props: { solarId: SOLAR_ID } });
+
+    for (const section of solarSections) {
+      const chapter = await screen.findByRole('heading', { level: 2, name: section.title });
+      expect(chapter).toBeInTheDocument();
+    }
+    const headings = screen.getAllByRole('heading', { level: 2 }).map((heading) => heading.textContent);
+    expect(headings).toEqual(solarSections.map((section) => section.title));
+    for (const section of solarSections) {
+      const region = within(screen.getByRole('region', { name: section.title }));
+      expect(region.getByText(section.body_md)).toBeInTheDocument();
+    }
+    // The warnings are the normalizer's notes: the reader never sees them.
+    expect(screen.queryByText(/trimmed|paragraphs|repeats|format/u)).not.toBeInTheDocument();
+  });
+});
+
+describe('SolarScreen: what opens the year', () => {
+  it('says the access could not be determined when report_access is missing, and never says it is open', async () => {
+    const withoutAccess: Me = { ...meAllAccess, report_access: undefined };
+    setup({ me: withoutAccess });
+
+    expect(await screen.findByRole('heading', { level: 2, name: copy.unknownAccessTitle })).toBeInTheDocument();
+    expect(screen.getByText(copy.unknownAccessText)).toBeInTheDocument();
+    // No silent fallback and nothing to order on a guess.
+    expect(screen.queryByRole('button', { name: copy.build })).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { level: 2, name: copy.noAccessTitle })).not.toBeInTheDocument();
+  });
+
+  it('says the year is unavailable, and not «buy it», when the server reports no right', () => {
+    const api = fakeApi();
+    setup({ api, me: { ...meAllAccess, report_access: { available: false, source: null, expires_at: null, chart_id: null } } });
+
+    expect(screen.getByRole('heading', { level: 2, name: copy.noAccessTitle })).toBeInTheDocument();
+    expect(api.createSolar).not.toHaveBeenCalled();
+    expect(screen.queryByText(/₽|звёзд|купить/i)).not.toBeInTheDocument();
+  });
+});

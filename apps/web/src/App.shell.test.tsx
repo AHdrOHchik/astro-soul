@@ -17,6 +17,7 @@ import {
   mePaid,
   meWithChart,
   REPORT_ID,
+  solarNoBirthTime,
   report,
   sections,
   setupUser,
@@ -125,6 +126,23 @@ describe('App shell: the bottom panel is always there', () => {
     await user.click(await screen.findByRole('button', { name: ru.chart.openReport }));
     expect(await screen.findByRole('region', { name: sections[0]?.title })).toBeInTheDocument();
     expectPanel();
+  });
+
+  it('is on the year screen, opened from the cabinet, and stays on the day it is built', async () => {
+    const { user } = returning(mePaid, (fake) => {
+      fake.getSolar.mockResolvedValue(solarNoBirthTime);
+    });
+
+    await screen.findByRole('heading', { name: ru.chart.title, level: 1 });
+    await user.click(tab('Кабинет'));
+    expect(await screen.findByRole('heading', { name: ru.settings.title, level: 1 })).toBeInTheDocument();
+
+    // The year is entered from the one place the app offers it, and the cabinet keeps its tab.
+    await user.click(screen.getByRole('button', { name: ru.solar.entryBuild }));
+    expect(await screen.findByText(ru.solar.housesTitle)).toBeInTheDocument();
+    expect(screen.getByText(ru.solar.housesText)).toBeInTheDocument();
+    const nav = expectPanel();
+    expect(within(nav).getByRole('button', { name: 'Кабинет' })).toHaveAttribute('aria-current', 'page');
   });
 
   it('is on the code activation screen', async () => {

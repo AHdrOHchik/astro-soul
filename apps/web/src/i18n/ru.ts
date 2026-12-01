@@ -539,6 +539,76 @@ export const ru = {
     breakerOpenText: 'Разбор сейчас не получается. Мы уже разбираемся — попробуй через полчаса.',
   },
 
+  /** Screen 10: the map of the year (solar), contract 1.7.0. There is no price for the year in the catalogue. */
+  solar: {
+    title: 'Карта года',
+    /** The entry in the cabinet: the product, in one line. */
+    entryTitle: 'Карта года',
+    entryLead: 'На год вперёд',
+    entryOpen: 'Открыть',
+    entryBuild: 'Построить',
+    entryBuilding: (progress: number) => `Собирается: ${String(progress)}%`,
+    entryReady: 'Год собран',
+    entryFailed: 'Сборка не удалась — можно попробовать снова',
+    /** The year cannot be opened: the entry stays, and says why. No price: the catalogue has none. */
+    entryNoAccess: 'Карта года недоступна',
+    entryNoAccessText: 'Год строится по праву на разбор: покупка разбора или подписка открывает и его.',
+    entryUnknownAccess: 'Не удалось определить доступ',
+    entryUnknownAccessText: 'Сервер не ответил, открыт ли разбор. Попробуй открыть год ещё раз.',
+    entryNoChart: 'Сначала построй карту',
+    entryNoChartText: 'Год считается по натальной карте: без неё его не построить.',
+
+    lead: 'Год от дня рождения до следующего дня рождения: пять глав о том, что в нём будет важным.',
+    idleTitle: 'Год вперёд',
+    idleText: 'Год считается по натальной карте: сервер соберёт его за пару минут. Можно уйти с экрана и вернуться — сборка идёт на сервере.',
+    build: 'Построить',
+    building: 'Отправляем заказ…',
+    pendingTitle: 'Собираем карту года',
+    pendingText: 'Можно уйти с экрана и вернуться: сборка идёт на сервере.',
+    progressLabel: 'Готовность карты года',
+    readyText: 'Год открыт полностью.',
+    /** Under the borders of the year: the server sent them in the local time of the birth place. */
+    localTimeNote: 'Местное время места рождения',
+    localTimeMissing: 'Сервер не прислал местное время возврата Солнца',
+    loadFailedTitle: 'Не удалось загрузить карту года',
+    /** A failure of the build itself: the right came back, the rebuild costs nothing. */
+    failedTitle: 'Не получилось собрать',
+    failedText: 'Год не собрался. Право на него вернулось: повторная сборка бесплатна.',
+    retry: 'Попробовать снова',
+    support: 'Связаться с поддержкой',
+    /** The birth time is unknown: the houses are counted and are not to be relied on. */
+    housesTitle: 'Дома посчитаны приблизительно',
+    housesText: 'Время рождения неизвестно, поэтому выводы по домам ограничены.',
+    /** `is_paid: false`: the opening of the first chapter, and the rest behind a lock. No price here. */
+    lockedTitle: 'Год ещё не открыт',
+    lockedText: 'Главы откроются, когда сервер подтвердит право на год.',
+    noAccessTitle: 'Карта года недоступна',
+    noAccessText: 'Год строится по праву на разбор: покупка разбора или подписка открывает и его. Отдельной цены у года нет.',
+    noAccessOtherChart: 'Право на разбор куплено для другой карты — год по этой не откроется.',
+    /** `402 report_grant_settled`: the right of this chart was already spent. Said plainly, and with no price. */
+    grantSettledTitle: 'Год недоступен',
+    grantSettledText: 'Право на разбор по этой карте уже использовано, поэтому новый год по ней не строится. Отдельной цены у года нет.',
+    unknownAccessTitle: 'Не удалось определить доступ',
+    unknownAccessText: 'Сервер не сказал, открыт ли разбор, а год без этого не строится. Обнови ответ сервера и попробуй снова.',
+    refreshAccess: 'Спросить сервер снова',
+    noChartTitle: 'Сначала построй карту',
+    noChartText: 'Год считается по натальной карте: без неё его не построить.',
+    buildChart: 'Построить карту',
+    notAvailableTitle: 'Год ещё не наступил',
+    notAvailableText: 'Возврат Солнца наступит в твой следующий день рождения — тогда и появится карта года.',
+    /** The year exists already, and this session does not know its id (contract 1.7.0 has no way from an order to a year). */
+    existsTitle: 'Год уже есть',
+    existsPending: 'Карта года на этот год уже собирается. Открой её чуть позже.',
+    existsReady: 'Карта года на этот год уже собрана. Открой её из кабинета.',
+    /** Something the app cannot name: the server's own words when it has them. */
+    orderFailedTitle: 'Не удалось заказать карту года',
+    rateLimited: 'Слишком часто, попробуй через минуту.',
+    breakerTitle: 'Год сейчас не собирается',
+    breakerText: 'Мы уже разбираемся. Попробуй позже.',
+    /** The chapter list, for a screen reader. */
+    chapters: 'Главы года',
+  },
+
   compatibility: {
     title: 'Совместимость с партнёром',
     entryTitle: 'Узнать совместимость с партнёром',

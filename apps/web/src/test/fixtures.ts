@@ -19,6 +19,8 @@ import type {
   Quota,
   Report,
   ReportSection,
+  Solar,
+  SolarSection,
 } from '../api';
 import { ApiError, type ApiErrorCode } from '../api';
 import { CONSENT_VERSION } from '../i18n/ru';
@@ -292,6 +294,65 @@ export const testCataloguePlans: PlanOffer[] = [
 
 export const REPORT_ID = '00000000-0000-4000-8000-0000000000aa';
 
+/** The year of the fixture chart (contract 1.7.0). The solar of a person born on 17 May 1994 falls on 17 May. */
+export const SOLAR_ID = '00000000-0000-4000-8000-0000000000c1';
+export const SOLAR_REPORT_ID = '00000000-0000-4000-8000-0000000000c2';
+
+/** The five chapters of the year, in the order the server sends them (already sorted by `order`). */
+export const solarSections: SolarSection[] = [
+  { key: 'year_core', title: 'Соляр года', body_md: 'Текст главы о годе.', order: 0 },
+  { key: 'year_work', title: 'Работа и деньги', body_md: 'Текст главы о работе.', order: 1 },
+  { key: 'year_relations', title: 'Отношения', body_md: 'Текст главы об отношениях.', order: 2 },
+  { key: 'year_energy', title: 'Энергия и здоровье', body_md: 'Текст главы об энергии.', order: 3 },
+  { key: 'year_summary', title: 'Итог года', body_md: 'Текст итоговой главы.', order: 4 },
+];
+
+/** A year the server is still writing: no chapters, five of them to come. */
+export const solarPending: Solar = {
+  solar_id: SOLAR_ID,
+  report_id: SOLAR_REPORT_ID,
+  chart_id: chart.chart_id,
+  status: 'pending',
+  progress: 20,
+  solar_year_start: '2026-05-17T04:12:00Z',
+  solar_year_end: '2027-05-17T10:05:00Z',
+  return_local: '17 мая 2026 г., 07:12',
+  place_label: 'Казань, RU',
+  houses_reliable: true,
+  caveats: [],
+  sections: [],
+  warnings: [],
+  is_paid: true,
+  teaser: '',
+  created_at: '2026-11-15T10:00:00Z',
+  ready_at: null,
+};
+
+/** The same year, written and open to its owner. */
+export const solarReady: Solar = {
+  ...solarPending,
+  status: 'ready',
+  progress: 100,
+  sections: solarSections,
+  ready_at: '2026-11-15T10:05:00Z',
+};
+
+/** A year without a known birth time: the houses are counted, and are not to be relied on. */
+export const solarNoBirthTime: Solar = {
+  ...solarReady,
+  houses_reliable: false,
+  caveats: ['Время рождения указано как неизвестное: выводы по домам ограничены.'],
+};
+
+/** A failed year: the right came back, the rebuild is free. */
+export const solarFailed: Solar = {
+  ...solarPending,
+  status: 'failed',
+  progress: 100,
+  ready_at: null,
+};
+
+
 /** Two chapters, the way a report in work has them: the first two of seven. */
 export const sections: ReportSection[] = [
   { key: 'core', title: 'Ядро личности', body_md: 'Текст первой главы.', order: 0 },
@@ -405,6 +466,8 @@ export function fakeApi() {
     createInvoice: vi.fn<Api['createInvoice']>().mockResolvedValue(reportInvoice),
     orderReport: vi.fn<Api['orderReport']>().mockResolvedValue(report),
     getReport: vi.fn<Api['getReport']>().mockResolvedValue(report),
+    createSolar: vi.fn<Api['createSolar']>().mockResolvedValue(solarPending),
+    getSolar: vi.fn<Api['getSolar']>().mockResolvedValue(solarReady),
     createReportPdf: vi.fn<Api['createReportPdf']>().mockResolvedValue({ status: 'ready', url: '/api/v1/files/pdf/report.pdf?sig=fresh', expires_at: '2026-11-16T10:00:00Z' }),
     getReportPdf: vi.fn<Api['getReportPdf']>().mockResolvedValue({ status: 'ready', url: '/api/v1/files/pdf/report.pdf?sig=fresh', expires_at: '2026-11-16T10:00:00Z' }),
     createShareCard: vi.fn<Api['createShareCard']>().mockResolvedValue({ url: '/api/v1/files/card/card.png?sig=secret', share_url: 'https://t.me/astro_soul_bot?start=sh_k7m2p9x4qz', expires_at: '2026-11-16T10:00:00Z', caption: 'Мне тут сделали разбор личности — залипательно' }),
