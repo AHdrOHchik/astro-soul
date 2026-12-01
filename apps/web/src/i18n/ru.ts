@@ -567,8 +567,17 @@ export const ru = {
     pendingText: 'Можно уйти с экрана и вернуться: сборка идёт на сервере.',
     progressLabel: 'Готовность карты года',
     readyText: 'Год открыт полностью.',
-    /** Under the borders of the year: the server sent them in the local time of the birth place. */
+    /** Under the borders of the year: they are read in the clock of the birth place, not of the device. */
     localTimeNote: 'Местное время места рождения',
+    /** The borders of the year as one interval: «с 7 октября 2026, 00:19 по 7 октября 2027, 06:07». */
+    rangeFrom: 'с',
+    rangeTo: 'по',
+    /**
+     * Without a zone in the data the end of the year cannot be put on a clock: the end is a date, no time.
+     * The start keeps the server's own local wording.
+     */
+    until: (date: string) => `год до ${date}`,
+    /** Without a zone and without the server's wording there is no clock to show at all. */
     localTimeMissing: 'Сервер не прислал местное время возврата Солнца',
     loadFailedTitle: 'Не удалось загрузить карту года',
     /** A failure of the build itself: the right came back, the rebuild costs nothing. */

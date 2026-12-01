@@ -344,6 +344,28 @@ export const solarNoBirthTime: Solar = {
   caveats: ['Время рождения указано как неизвестное: выводы по домам ограничены.'],
 };
 
+/**
+ * The year of a person born in Donetsk, with the borders as the server sends them: two UTC moments and the
+ * start in words.
+ *
+ * `return_local` here is deliberately worded in a zone two hours west of the birth place (`22:19` for
+ * `21:19Z`): that is the sort of wording a device would print, and the screen must not use it — the borders
+ * are read in the clock of the birth place, which the data names separately (`SOLAR_BIRTH_TZ`).
+ */
+export const solarBorders: Solar = {
+  ...solarReady,
+  solar_year_start: '2026-10-06T21:19:00Z',
+  solar_year_end: '2027-10-07T03:07:05.289Z',
+  return_local: '6 октября 2026 г., 22:19',
+  place_label: 'Донецк, UA',
+};
+
+/** The zone of that birth place: UTC+3 in October, kept in the chart the server sent. */
+export const SOLAR_BIRTH_TZ = 'Europe/Moscow';
+
+/** A zone two hours east of it: the same moments must read differently, and only because the data says so. */
+export const SOLAR_OTHER_TZ = 'Asia/Yekaterinburg';
+
 /** A failed year: the right came back, the rebuild is free. */
 export const solarFailed: Solar = {
   ...solarPending,

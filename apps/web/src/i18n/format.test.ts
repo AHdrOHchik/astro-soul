@@ -1,5 +1,18 @@
 import { describe, expect, it } from 'vitest';
-import { countryName, formatCount, formatDate, formatDay, formatDayMonth, formatDayMonthOf, formatPosition, formatRegion, pluralForm } from './format';
+import {
+  countryName,
+  formatCount,
+  formatDate,
+  formatDay,
+  formatDayIn,
+  formatDayMonth,
+  formatDayMonthOf,
+  formatMomentIn,
+  formatPosition,
+  formatRegion,
+  isKnownTimeZone,
+  pluralForm,
+} from './format';
 
 describe('formatDate', () => {
   it('prints an ISO date in Russian without shifting the day', () => {
@@ -81,5 +94,40 @@ describe('formatDayMonth', () => {
   it('returns anything else as is', () => {
     expect(formatDayMonth('14.11.2026')).toBe('14.11.2026');
     expect(formatDayMonth('')).toBe('');
+  });
+});
+
+describe('formatMomentIn: a moment in the zone the data names', () => {
+  // 2026-10-06T21:19:00Z: midnight has just passed in the birth place (UTC+3), the evening is still in UTC.
+  const start = '2026-10-06T21:19:00Z';
+
+  it('prints the clock of that zone, and not the device\'s and not UTC', () => {
+    expect(formatMomentIn(start, 'Europe/Moscow')).toBe('7 октября 2026, 00:19');
+    expect(formatMomentIn(start, 'Asia/Yekaterinburg')).toBe('7 октября 2026, 02:19');
+    expect(formatMomentIn(start, 'UTC')).toBe('6 октября 2026, 21:19');
+  });
+
+  it('keeps midnight at zero, not at twenty-four', () => {
+    expect(formatMomentIn('2026-10-06T21:00:00Z', 'Europe/Moscow')).toBe('7 октября 2026, 00:00');
+  });
+
+  it('answers nothing when the zone or the moment is not usable, so no caller falls back to the device', () => {
+    expect(formatMomentIn(start, 'Mars/Olympus')).toBeNull();
+    expect(formatMomentIn(start, '')).toBeNull();
+    expect(formatMomentIn('not a moment', 'Europe/Moscow')).toBeNull();
+  });
+
+  it('prints the day of a moment in that zone, without a time', () => {
+    expect(formatDayIn('2027-10-07T03:07:05.289Z', 'Europe/Moscow')).toBe('7 октября 2027');
+    // The same moment is the previous day ten hours west of UTC: the zone decides, not the UTC date.
+    expect(formatDayIn('2027-10-07T03:07:05.289Z', 'Pacific/Honolulu')).toBe('6 октября 2027');
+  });
+
+  it('knows which zones it can format in', () => {
+    expect(isKnownTimeZone('Europe/Moscow')).toBe(true);
+    expect(isKnownTimeZone('Mars/Olympus')).toBe(false);
+    expect(isKnownTimeZone('')).toBe(false);
+    expect(isKnownTimeZone(null)).toBe(false);
+    expect(isKnownTimeZone(undefined)).toBe(false);
   });
 });

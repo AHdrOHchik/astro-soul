@@ -20,6 +20,7 @@ import { reportOpenFor, useReportAccess } from '../../lib/reportAccess';
 import type { Telegram } from '../../telegram';
 import styles from './SolarScreen.module.css';
 import { useSolar, type SolarFlow, type SolarView } from './useSolar';
+import { yearBordersOf } from './yearBorders';
 
 const copy = ru.solar;
 const SKELETON_LINES = [0, 1, 2];
@@ -33,6 +34,11 @@ export interface SolarScreenProps {
   chartId: string | null;
   /** The year this session already knows of; null when the app has not heard of one. */
   solarId: string | null;
+  /**
+   * The zone of the birth place, from the data (the natal chart's place), never from the device: the year
+   * is counted for the birth place, so its borders are read there. Without it the end is a date, not a time.
+   */
+  birthTimeZone?: string | null;
   /** The tap that led here asked for the year: it is ordered at once. */
   orderAtOnce?: boolean;
   track: Track;
@@ -62,6 +68,7 @@ export function SolarScreen({
   me,
   chartId,
   solarId,
+  birthTimeZone = null,
   orderAtOnce = false,
   track,
   telegram,
@@ -117,7 +124,7 @@ export function SolarScreen({
     // The right names another chart: a purchase of one chart does not open another.
     body = <StateView title={copy.noAccessTitle} text={copy.noAccessOtherChart} />;
   } else {
-    body = <Flow view={flow.view} flow={flow} support={support} onBuildChart={onBuildChart} />;
+    body = <Flow view={flow.view} flow={flow} support={support} onBuildChart={onBuildChart} timeZone={birthTimeZone} />;
   }
 
   return (
@@ -136,11 +143,14 @@ function Flow({
   flow,
   support,
   onBuildChart,
+  timeZone,
 }: {
   view: SolarView;
   flow: SolarFlow;
   support: ReactNode;
   onBuildChart?: () => void;
+  /** The zone of the birth place; null when the data does not name one. */
+  timeZone: string | null;
 }) {
   if (view.kind === 'idle') {
     return (
@@ -210,7 +220,7 @@ function Flow({
       </div>
     );
   }
-  return <Year solar={solar} />;
+  return <Year solar={solar} timeZone={timeZone} />;
 }
 
 /**
@@ -219,19 +229,34 @@ function Flow({
  * The borders are shown in the words the server made for them (`return_local`), in the time of the birth
  * place: the time zone of the device is not the time zone the year was counted in.
  */
-function Year({ solar }: { solar: Solar }) {
+function Year({ solar, timeZone }: { solar: Solar; timeZone: string | null }) {
+  const borders = yearBordersOf(solar, timeZone);
   const chapters = useMemo(() => solar.sections, [solar.sections]);
   return (
     <>
       <div className={styles.borders}>
-        {/* The server's own words for the borders, in the time of the birth place: no clock of the device. */}
-        <time className={styles.bordersValue} dateTime={solar.solar_year_start}>
-          {solar.return_local ?? solar.solar_year_start}
-        </time>
-        <time className={styles.bordersValue} dateTime={solar.solar_year_end}>
-          {solar.solar_year_end}
-        </time>
-        <span className={styles.bordersNote}>{solar.return_local === null ? copy.localTimeMissing : copy.localTimeNote}</span>
+        {/*
+          The year is an interval, and both of its borders are read in the clock of the birth place — the
+          zone comes from the data (the chart's place), never from the device. Without a zone the end has no
+          clock to be read in, so it is a date, and the start keeps the server's own wording.
+        */}
+        {borders.kind === 'range' ? (
+          <p className={styles.bordersValue}>
+            {copy.rangeFrom}{' '}
+            <time dateTime={solar.solar_year_start}>{borders.from}</time> {copy.rangeTo}{' '}
+            <time dateTime={solar.solar_year_end}>{borders.to}</time>
+          </p>
+        ) : (
+          <>
+            {borders.start !== null && (
+              <p className={styles.bordersValue}>
+                <time dateTime={solar.solar_year_start}>{borders.start}</time>
+              </p>
+            )}
+            {borders.until !== null && <p className={styles.bordersValue}>{copy.until(borders.until)}</p>}
+          </>
+        )}
+        <span className={styles.bordersNote}>{copy.localTimeNote}</span>
         {solar.place_label !== null && <span className={styles.place}>{solar.place_label}</span>}
       </div>
       {!solar.houses_reliable && (

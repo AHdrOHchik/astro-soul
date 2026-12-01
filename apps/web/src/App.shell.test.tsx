@@ -141,6 +141,11 @@ describe('App shell: the bottom panel is always there', () => {
     await user.click(screen.getByRole('button', { name: ru.solar.entryBuild }));
     expect(await screen.findByText(ru.solar.housesTitle)).toBeInTheDocument();
     expect(screen.getByText(ru.solar.housesText)).toBeInTheDocument();
+    // The borders of the year are read in the zone of the birth place from the chart the app holds, not
+    // in the zone of the device: the fixture was born in Kazan (UTC+3), 04:12 UTC is 07:12 there.
+    expect(await screen.findByText('17 мая 2026, 07:12')).toBeInTheDocument();
+    expect(screen.getByText('17 мая 2027, 13:05')).toBeInTheDocument();
+    expect(screen.queryByText(/\d{4}-\d{2}-\d{2}T/u)).not.toBeInTheDocument();
     const nav = expectPanel();
     expect(within(nav).getByRole('button', { name: 'Кабинет' })).toHaveAttribute('aria-current', 'page');
   });

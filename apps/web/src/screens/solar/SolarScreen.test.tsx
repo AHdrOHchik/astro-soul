@@ -12,7 +12,10 @@ import {
   fakeTelegram,
   meAllAccess,
   setupUser,
+  SOLAR_BIRTH_TZ,
   SOLAR_ID,
+  SOLAR_OTHER_TZ,
+  solarBorders,
   solarFailed,
   solarNoBirthTime,
   solarPending,
@@ -245,6 +248,52 @@ describe('SolarScreen: the year that is ready', () => {
 
     expect(await screen.findByText('18 мая 2027 г., 09:40')).toBeInTheDocument();
     expect(screen.queryByText(solarReady.return_local ?? '')).not.toBeInTheDocument();
+  });
+
+  it('reads both borders of the year in the birth place\'s clock and never puts a UTC moment on screen', async () => {
+    setup({ answer: solarBorders, props: { solarId: SOLAR_ID, birthTimeZone: SOLAR_BIRTH_TZ } });
+
+    // 2026-10-06T21:19:00Z is 7 October 00:19 where the person was born, and 2027-10-07T03:07:05.289Z is 06:07.
+    expect(await screen.findByText('7 октября 2026, 00:19')).toBeInTheDocument();
+    expect(screen.getByText('7 октября 2027, 06:07')).toBeInTheDocument();
+    expect(screen.getByText(copy.localTimeNote)).toBeInTheDocument();
+    expect(screen.getByText('Донецк, UA')).toBeInTheDocument();
+
+    // No machine string reaches the screen, and the wording of another clock (22:19 in the fixture) is not used.
+    expect(screen.queryByText(/\d{4}-\d{2}-\d{2}T/u)).not.toBeInTheDocument();
+    expect(screen.queryByText(/22:19/u)).not.toBeInTheDocument();
+  });
+
+  it('moves both borders when the data names another zone: the clock comes from the data, not the device', async () => {
+    const first = setup({ answer: solarBorders, props: { solarId: SOLAR_ID, birthTimeZone: SOLAR_BIRTH_TZ } });
+    expect(await screen.findByText('7 октября 2026, 00:19')).toBeInTheDocument();
+
+    // Two hours east — two hours later on both borders, and nowhere else.
+    first.unmount();
+    setup({ answer: solarBorders, props: { solarId: SOLAR_ID, birthTimeZone: SOLAR_OTHER_TZ } });
+
+    expect(await screen.findByText('7 октября 2026, 02:19')).toBeInTheDocument();
+    expect(screen.getByText('7 октября 2027, 08:07')).toBeInTheDocument();
+    expect(screen.queryByText('7 октября 2026, 00:19')).not.toBeInTheDocument();
+    expect(screen.queryByText('7 октября 2027, 06:07')).not.toBeInTheDocument();
+    expect(screen.queryByText(/\d{4}-\d{2}-\d{2}T/u)).not.toBeInTheDocument();
+  });
+
+  it('does not read an ISO word of `return_local` as a moment of the device', async () => {
+    const machine: Solar = { ...solarBorders, return_local: '2026-10-07T00:19:00' };
+
+    // Without a zone the end has no clock: the year keeps a date, and the start keeps no machine string.
+    const view = setup({ answer: machine, props: { solarId: SOLAR_ID, birthTimeZone: null } });
+    expect(await screen.findByText('год до 7 октября 2027')).toBeInTheDocument();
+    expect(screen.queryByText(/\d{4}-\d{2}-\d{2}T/u)).not.toBeInTheDocument();
+    expect(screen.queryByText(/00:19/u)).not.toBeInTheDocument();
+
+    // With a zone the borders come from the moments themselves: the ISO word is not shown either, and not shifted.
+    view.unmount();
+    setup({ answer: machine, props: { solarId: SOLAR_ID, birthTimeZone: SOLAR_BIRTH_TZ } });
+    expect(await screen.findByText('7 октября 2026, 00:19')).toBeInTheDocument();
+    expect(screen.getByText('7 октября 2027, 06:07')).toBeInTheDocument();
+    expect(screen.queryByText(/\d{4}-\d{2}-\d{2}T/u)).not.toBeInTheDocument();
   });
 
   it('warns that the houses are limited when the birth time is unknown, and keeps the caveats', async () => {
