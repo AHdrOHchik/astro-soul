@@ -76,6 +76,51 @@ jobs:
       - name: docker compose config
         run: docker compose config -q
 
+      # Б-0 (инцидент: база была открыта из интернета и удалена): итоговый
+      # прод-конфиг не должен публиковать порты postgres/redis наружу.
+      # Страж обязан ломать сборку, а не быть рекомендацией.
+      - name: Страж портов Б-0 (postgres/redis)
+        run: |
+          set -euo pipefail
+          docker compose -f docker-compose.yml -f docker-compose.prod.yml config \
+            | scripts/deploy/check-no-public-ports.sh
+
+      # Б-6: таблица джобов в infra/cron.md обязана совпадать с JOB_NAMES.
+      - name: Страж cron-документации Б-6
+        run: scripts/deploy/check-cron-docs.sh
+
+      # Б-10: DROP COLUMN/TABLE в миграциях необратимы (откат деплоя миграции
+      # не откатывает). Такие миграции требуют явной метки PR
+      # `migrations-destructive` (выдаётся только с разрешения владельца).
+      - name: Страж миграций Б-10 (только PR)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          labels="$(jq -r '.pull_request.labels[].name' "$GITHUB_EVENT_PATH" | tr '\n' ' ')"
+          git fetch --no-tags --depth=100 origin "$BASE_REF" 2>/dev/null || true
+          changed="$(git diff --name-only "origin/${BASE_REF}...HEAD" -- migrations/ 2>/dev/null \
+            || git diff --name-only "origin/${BASE_REF}" HEAD -- migrations/)"
+          if [[ -z "$changed" ]]; then
+            echo "Миграции в этом PR не менялись"
+            exit 0
+          fi
+          echo "Изменённые миграции:"; echo "$changed"
+          bad=0
+          while IFS= read -r f; do
+            [[ -f "$f" ]] || continue
+            scripts/deploy/check-migrations-safe.sh "$f" || bad=1
+          done <<< "$changed"
+          if [[ "$bad" -ne 0 ]]; then
+            if grep -qw 'migrations-destructive' <<< "$labels"; then
+              echo "Метка migrations-destructive стоит — деструктивные миграции в этом PR разрешены"
+            else
+              echo "FAIL: миграции содержат DROP COLUMN/TABLE. Поставь метку PR 'migrations-destructive' (с разрешения владельца) или перепиши миграцию обратно-совместимо" >&2
+              exit 1
+            fi
+          fi
+
       - name: Миграции и планы
         run: |
           pnpm db:migrate

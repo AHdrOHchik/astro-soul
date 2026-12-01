@@ -38,6 +38,7 @@ jobs:
       api_image: ${{ steps.img.outputs.api }}
       web_image: ${{ steps.img.outputs.web }}
       admin_image: ${{ steps.img.outputs.admin }}
+      astro_image: ${{ steps.img.outputs.astro }}
 
     steps:
       - uses: actions/checkout@v4
@@ -56,6 +57,7 @@ jobs:
           echo "api=ghcr.io/${owner}/astro-soul-api" >> "$GITHUB_OUTPUT"
           echo "web=ghcr.io/${owner}/astro-soul-web" >> "$GITHUB_OUTPUT"
           echo "admin=ghcr.io/${owner}/astro-soul-admin" >> "$GITHUB_OUTPUT"
+          echo "astro=ghcr.io/${owner}/astro-soul-astro" >> "$GITHUB_OUTPUT"
 
       - name: Тег релиза
         id: meta
@@ -141,13 +143,18 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
           BOOTSTRAP: ${{ inputs.bootstrap }}
           API_MOCK: '0'
-          # Админка ждёт VITE_TG_BOT_USERNAME; это то же публичное имя бота,
-          # что задано vars.VITE_BOT_USERNAME для мини-аппа.
-          VITE_TG_BOT_USERNAME: ${{ vars.VITE_BOT_USERNAME }}
+          # Б-2а: панель ждёт VITE_TG_BOT_USERNAME (своё имя переменной, не
+          # VITE_BOT_USERNAME как у мини-аппа). Значение — то же имя бота из
+          # BotFather; задаётся отдельной vars.VITE_TG_BOT_USERNAME.
+          VITE_TG_BOT_USERNAME: ${{ vars.VITE_TG_BOT_USERNAME }}
         run: |
           set -euo pipefail
           if [[ ! -f apps/admin/scripts/check-no-mock.mjs ]]; then
             echo "ОШИБКА (Б-2): apps/admin/scripts/check-no-mock.mjs отсутствует — страж мока для админки не существует" >&2
+            exit 1
+          fi
+          if [[ -z "${VITE_TG_BOT_USERNAME:-}" ]]; then
+            echo "ОШИБКА (Б-2а): vars.VITE_TG_BOT_USERNAME пуст — виджет входа не отрисуется. Собирать админку без бота нельзя: задай vars.VITE_TG_BOT_USERNAME (то же значение, что vars.VITE_BOT_USERNAME) и перезапусти release" >&2
             exit 1
           fi
           pnpm --filter @astro-soul/admin build
@@ -213,9 +220,27 @@ jobs:
           platforms: linux/amd64
           build-args: |
             VITE_API_BASE_URL=
+            VITE_TG_BOT_USERNAME=${{ vars.VITE_TG_BOT_USERNAME }}
           tags: |
             ${{ steps.img.outputs.admin }}:${{ steps.meta.outputs.tag }}
             ${{ steps.img.outputs.admin }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Б-9а: astro-сайдкар собирается тем же релизом и публикуется в GHCR тем же
+      # тегом, что api/web. Раньше его приходилось доставлять руками (bootstrap,
+      # 2 ГБ на сервере) — с этим шагом деплою хватает host-edge.yml со
+      # `image: ghcr.io/<owner>/astro-soul-astro:${RELEASE_TAG}`.
+      - name: Сборка и публикация astro
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/astro.Dockerfile
+          push: true
+          platforms: linux/amd64
+          tags: |
+            ${{ steps.img.outputs.astro }}:${{ steps.meta.outputs.tag }}
+            ${{ steps.img.outputs.astro }}:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -251,12 +276,13 @@ jobs:
           API_IMAGE: ${{ steps.img.outputs.api }}
           WEB_IMAGE: ${{ steps.img.outputs.web }}
           ADMIN_IMAGE: ${{ steps.img.outputs.admin }}
+          ASTRO_IMAGE: ${{ steps.img.outputs.astro }}
         run: |
           {
             echo "## release"
             echo "- Тег: \`$TAG\`"
             echo "- Время (UTC): $(date -u '+%Y-%m-%d %H:%M:%S')"
             echo "- bootstrap: $BOOTSTRAP"
-            echo "- Образы: \`$API_IMAGE:$TAG\`, \`$WEB_IMAGE:$TAG\`, \`$ADMIN_IMAGE:$TAG\` (и \`:latest\`)"
+            echo "- Образы: \`$API_IMAGE:$TAG\`, \`$WEB_IMAGE:$TAG\`, \`$ADMIN_IMAGE:$TAG\`, \`$ASTRO_IMAGE:$TAG\` (и \`:latest\`)"
             echo "- Артефакт: admin-dist (статика админки, страж мока)"
           } >> "$GITHUB_STEP_SUMMARY"

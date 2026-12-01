@@ -13,6 +13,25 @@ services:
     restart: unless-stopped
     # В проде порты БД и Redis наружу не публикуются.
     ports: !reset []
+    # Б-5: тюнинг едет с репозиторием (переживает переезд сервера; host-edge.yml
+    # — host-specific и при замене теряется). command в overlay ЗАМЕНЯЕТ базовый,
+    # поэтому базовые флаги (log_min_duration_statement, timezone) повторены.
+    # Значения под VPS с лимитом памяти 512M: shared_buffers — половина,
+    # effective_cache_size — под оценку page cache хоста.
+    command:
+      - postgres
+      - -c
+      - log_min_duration_statement=300
+      - -c
+      - timezone=UTC
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - work_mem=8MB
+      - -c
+      - effective_cache_size=768MB
+      - -c
+      - max_connections=60
     logging: *prod-logging
     security_opt:
       - no-new-privileges:true

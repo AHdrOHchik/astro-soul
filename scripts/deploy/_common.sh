@@ -10,6 +10,11 @@ compose_args() {
   local -a args=("-f" "$ROOT_DIR/docker-compose.yml")
   if [[ "$DEPLOY_ENV" == "prod" ]]; then
     args+=("-f" "$ROOT_DIR/docker-compose.prod.yml")
+    # На сервере образы берутся из host-edge.yml (GHCR-теги); без него
+    # `run api` искал бы локальные имена astro-soul/*, которых на сервере нет.
+    if [[ -f "$ROOT_DIR/deploy/host-edge.yml" ]]; then
+      args+=("-f" "$ROOT_DIR/deploy/host-edge.yml")
+    fi
   fi
   printf '%s\n' "${args[@]}"
 }

@@ -112,6 +112,42 @@ mapfile -t compose_images < <("${COMPOSE[@]}" config --images)
 # Сравниваем без учёта регистра: host-edge.yml может быть написан и с большой
 # буквы, compose всё равно нормализует имя в нижний регистр.
 compose_images_lc="$(printf '%s\n' "${compose_images[@]}" | tr '[:upper:]' '[:lower:]')"
+
+# Б-9.3: страж незаменённой заглушки. Если в host-edge.yml остались OWNER,
+# <owner> или пустой тег, compose тихо молится на несуществующий образ — ловим
+# это до проверок образов/скачивания/миграций и печатаем фактические строки
+# image: из резолвленного конфига, чтобы было видно, что не так.
+placeholder_hits=0
+while IFS= read -r img_line; do
+  val="${img_line#*image:}"
+  val="${val//\"/}"
+  val="${val//\'/}"
+  val="${val// /}"
+  [[ -n "$val" ]] || continue
+  bad=""
+  case "$val" in
+    *'${'*|*'<'*|*'>'*) bad="не разрешённая переменная/плейсхолдер" ;;
+  esac
+  if [[ -z "$bad" ]] && grep -qi 'owner' <<< "$val"; then
+    bad="имя образа содержит owner — не заменена заглушка"
+  fi
+  if [[ -z "$bad" ]]; then
+    tag_part="${val##*:}"
+    if [[ "$tag_part" == "$val" || -z "$tag_part" ]]; then
+      bad="пустой тег образа"
+    fi
+  fi
+  if [[ -n "$bad" ]]; then
+    echo "FAIL: $bad: $img_line" >&2
+    placeholder_hits=$((placeholder_hits + 1))
+  fi
+done < <("${COMPOSE[@]}" config 2>/dev/null | grep -E '^[[:space:]]*image:')
+if [[ "$placeholder_hits" -gt 0 ]]; then
+  echo "Фактические строки image: в резолвленном конфиге:" >&2
+  "${COMPOSE[@]}" config 2>/dev/null | grep -E '^[[:space:]]*image:' >&2 || true
+  die "не заменена заглушка в deploy/host-edge.yml (OWNER/<owner>/пустой тег) — деплой остановлен до скачивания образов и миграций"
+fi
+
 require_compose_image() {
   grep -Fxq "$1" <<< "$compose_images_lc" || \
     die "в compose нет образа $1 — поправь deploy/host-edge.yml (имя GHCR в нижнем регистре, тег версии, не latest); compose видит: $(printf '%s ' "${compose_images[@]}")"
@@ -125,6 +161,25 @@ migrate_image_line="$(grep -A8 -E '^[[:space:]]+migrate:[[:space:]]*$' deploy/ho
   | grep -m1 -E '^[[:space:]]+image:[[:space:]]*ghcr\.io/' || true)"
 [[ -n "$migrate_image_line" ]] || \
   die "deploy/host-edge.yml должен переопределить image сервиса migrate на GHCR api-образ"
+
+# Б-2: админка выкладывается сервисом compose (профиль admin), а не rsync.
+# Настройку проверяем сразу, но стоп — только в конце деплоя: мини-апп не
+# должен зависеть от панели (переходный период, см. docs/DEPLOY.md).
+admin_ref="ghcr.io/${owner_lc}/astro-soul-admin:${TAG}"
+admin_configured=0
+grep -Fxq "$admin_ref" <<< "$compose_images_lc" && admin_configured=1
+if [[ "$admin_configured" -ne 1 ]]; then
+  echo "ВНИМАНИЕ: в compose нет образа $admin_ref для сервиса admin — панель не будет обновлена, шаг в конце деплоя упадёт с инструкцией" >&2
+fi
+
+# Б-0 (инцидент с открытой из интернета базой): до каких-либо действий с
+# контейнерами проверяем, что итоговый конфиг не публикует postgres/redis
+# наружу. Страж версионируется в репозитории; его отсутствие — тоже стоп.
+if [[ ! -f scripts/deploy/check-no-public-ports.sh ]]; then
+  die "нет scripts/deploy/check-no-public-ports.sh — тег '$TAG' без стража портов Б-0; деплой заблокирован, нужен более новый тег"
+fi
+"${COMPOSE[@]}" config | bash scripts/deploy/check-no-public-ports.sh || \
+  die "check-no-public-ports: postgres/redis публикуются наружу — деплой остановлен до миграций и up"
 
 # --password-stdin: токен не попадает ни в аргументы процесса, ни в логи.
 printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin >/dev/null
@@ -159,15 +214,16 @@ pull_with_retry() {
   return 1
 }
 
-# astro — локальный образ bootstrap: его нет ни в одном registry, поэтому
-# отсутствие — ошибка конфигурации, а не сети. Выясняем это сразу, до
-# скачивания остального. По умолчанию compose ждёт тег local (IMAGE_TAG:-local),
-# свой тег — через IMAGE_TAG в .env на сервере.
+# Б-9а: astro собирается release и публикуется в GHCR тем же тегом, что api/web
+# (ghcr.io/<owner>/astro-soul-astro:<TAG>). Локальный astro-soul/astro:local из
+# bootstrap остаётся совместимым: отсутствие любого из вариантов — ошибка
+# конфигурации, а не сети. Выясняем это сразу, до скачивания остального.
+astro_ref="ghcr.io/${owner_lc}/astro-soul-astro:${TAG}"
 for img in "${compose_images[@]}"; do
   case "$img" in
     astro-soul/astro|astro-soul/astro:*)
       docker image inspect "$img" >/dev/null 2>&1 || \
-        die "образ $img не найден на сервере — astro не публикуется в GHCR и готовится только на bootstrap (по умолчанию это тег local, свой — через IMAGE_TAG в .env); доставь образ по docs/DEPLOY.md и повтори deploy (CI не собирает образы на сервере)"
+        die "образ $img не найден на сервере: подойдёт GHCR $astro_ref (его собирает release) или локальный $img из bootstrap (docs/DEPLOY.md); добавь image astro в host-edge.yml либо доставь bootstrap-образ и повтори deploy (CI не собирает образы на сервере)"
       ;;
   esac
 done
@@ -180,10 +236,11 @@ for img in "${compose_images[@]}"; do
     astro-soul/astro|astro-soul/astro:*)
       continue  # уже проверено выше
       ;;
-    astro-soul/admin|astro-soul/admin:*|astro-soul-admin|astro-soul-admin:*)
-      # Админка живёт в профиле admin: up без --profile её не поднимает, а
-      # деплой её сознательно не тянет (см. «Админка» в docs/DEPLOY.md).
-      echo "Пропускаю $img: сервис admin в профиле, деплой его не поднимает"
+    astro-soul/admin|astro-soul/admin:*)
+      # Переходный период: без переопределения image в host-edge.yml admin
+      # резолвится в локальное имя, которого нет в registry. Статус
+      # admin-сервиса проверяется отдельным шагом в конце деплоя.
+      echo "Пропускаю $img: не GHCR-образ админки (ожидается $admin_ref)"
       continue
       ;;
   esac
@@ -282,6 +339,23 @@ case "$health" in
     exit 1
     ;;
 esac
+
+# Б-2: админка — сервис compose (профиль admin), отдельным последним шагом:
+# падение панели не откатывает уже выложенный и здоровый мини-апп, но и молча
+# пропустить его нельзя (раньше панель «тихо» перезаписывалась rsync-статикой).
+if [[ "$health" != "ok" ]]; then
+  echo "ВНИМАНИЕ: health=$health — админка не обновляется; разберись с мини-аппом и повтори deploy" >&2
+elif [[ "$admin_configured" -ne 1 ]]; then
+  die "мини-апп выложен и здоров, но админка НЕ обновлена: в deploy/host-edge.yml нет image $admin_ref для сервиса admin (шаблон в docs/DEPLOY.md). Старый путь rsync в /var/www/admin удалён — добавь блок admin в host-edge.yml и повтори deploy с тем же тегом"
+else
+  echo "Админка: --profile admin up -d admin ($admin_ref)"
+  "${COMPOSE[@]}" --profile admin up -d admin
+  admin_cid="$("${COMPOSE[@]}" --profile admin ps -q admin || true)"
+  [[ -n "$admin_cid" ]] || die "админка не поднялась: нет контейнера admin (мини-апп выложен и здоров)"
+  [[ "$(docker inspect -f '{{.State.Running}}' "$admin_cid")" == "true" ]] || \
+    die "админка не поднялась: контейнер admin не работает (мини-апп выложен и здоров)"
+  echo "Админка поднята: $admin_ref"
+fi
 
 # prune без -a трогает только dangling-слои: все теги (в том числе последние
 # три и предыдущий для отката) остаются на месте.
