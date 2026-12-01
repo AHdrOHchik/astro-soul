@@ -178,15 +178,16 @@ pull_with_retry() {
   return 1
 }
 
-# astro — локальный образ bootstrap: его нет ни в одном registry, поэтому
-# отсутствие — ошибка конфигурации, а не сети. Выясняем это сразу, до
-# скачивания остального. По умолчанию compose ждёт тег local (IMAGE_TAG:-local),
-# свой тег — через IMAGE_TAG в .env на сервере.
+# Б-9а: astro собирается release и публикуется в GHCR тем же тегом, что api/web
+# (ghcr.io/<owner>/astro-soul-astro:<TAG>). Локальный astro-soul/astro:local из
+# bootstrap остаётся совместимым: отсутствие любого из вариантов — ошибка
+# конфигурации, а не сети. Выясняем это сразу, до скачивания остального.
+astro_ref="ghcr.io/${owner_lc}/astro-soul-astro:${TAG}"
 for img in "${compose_images[@]}"; do
   case "$img" in
     astro-soul/astro|astro-soul/astro:*)
       docker image inspect "$img" >/dev/null 2>&1 || \
-        die "образ $img не найден на сервере — astro не публикуется в GHCR и готовится только на bootstrap (по умолчанию это тег local, свой — через IMAGE_TAG в .env); доставь образ по docs/DEPLOY.md и повтори deploy (CI не собирает образы на сервере)"
+        die "образ $img не найден на сервере: подойдёт GHCR $astro_ref (его собирает release) или локальный $img из bootstrap (docs/DEPLOY.md); добавь image astro в host-edge.yml либо доставь bootstrap-образ и повтори deploy (CI не собирает образы на сервере)"
       ;;
   esac
 done

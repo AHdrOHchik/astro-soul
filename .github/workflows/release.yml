@@ -38,6 +38,7 @@ jobs:
       api_image: ${{ steps.img.outputs.api }}
       web_image: ${{ steps.img.outputs.web }}
       admin_image: ${{ steps.img.outputs.admin }}
+      astro_image: ${{ steps.img.outputs.astro }}
 
     steps:
       - uses: actions/checkout@v4
@@ -56,6 +57,7 @@ jobs:
           echo "api=ghcr.io/${owner}/astro-soul-api" >> "$GITHUB_OUTPUT"
           echo "web=ghcr.io/${owner}/astro-soul-web" >> "$GITHUB_OUTPUT"
           echo "admin=ghcr.io/${owner}/astro-soul-admin" >> "$GITHUB_OUTPUT"
+          echo "astro=ghcr.io/${owner}/astro-soul-astro" >> "$GITHUB_OUTPUT"
 
       - name: Тег релиза
         id: meta
@@ -225,6 +227,23 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      # Б-9а: astro-сайдкар собирается тем же релизом и публикуется в GHCR тем же
+      # тегом, что api/web. Раньше его приходилось доставлять руками (bootstrap,
+      # 2 ГБ на сервере) — с этим шагом деплою хватает host-edge.yml со
+      # `image: ghcr.io/<owner>/astro-soul-astro:${RELEASE_TAG}`.
+      - name: Сборка и публикация astro
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/astro.Dockerfile
+          push: true
+          platforms: linux/amd64
+          tags: |
+            ${{ steps.img.outputs.astro }}:${{ steps.meta.outputs.tag }}
+            ${{ steps.img.outputs.astro }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
       # Проверяем именно прод-теги в реестре: один манифест на version/latest,
       # платформа linux/amd64. Содержимое бандла здесь не распаковывается —
       # это не выдаётся за проверку UI.
@@ -257,12 +276,13 @@ jobs:
           API_IMAGE: ${{ steps.img.outputs.api }}
           WEB_IMAGE: ${{ steps.img.outputs.web }}
           ADMIN_IMAGE: ${{ steps.img.outputs.admin }}
+          ASTRO_IMAGE: ${{ steps.img.outputs.astro }}
         run: |
           {
             echo "## release"
             echo "- Тег: \`$TAG\`"
             echo "- Время (UTC): $(date -u '+%Y-%m-%d %H:%M:%S')"
             echo "- bootstrap: $BOOTSTRAP"
-            echo "- Образы: \`$API_IMAGE:$TAG\`, \`$WEB_IMAGE:$TAG\`, \`$ADMIN_IMAGE:$TAG\` (и \`:latest\`)"
+            echo "- Образы: \`$API_IMAGE:$TAG\`, \`$WEB_IMAGE:$TAG\`, \`$ADMIN_IMAGE:$TAG\`, \`$ASTRO_IMAGE:$TAG\` (и \`:latest\`)"
             echo "- Артефакт: admin-dist (статика админки, страж мока)"
           } >> "$GITHUB_STEP_SUMMARY"

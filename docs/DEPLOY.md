@@ -108,9 +108,10 @@ CI собирает образы и выкладывает их; этот фай
 
 1. **Bootstrap вручную по runbook владельца:** VPS, пользователь `deploy`,
    Docker + compose v2, `curl`, `rsync`; `/srv/astro-soul` с клоном репозитория;
-   `.env` с правами `600`; образ `astro-soul/astro:local` — доставь его по
-   разделу «Доставка образа astro (bootstrap)» ниже (CI его не собирает и
-   в GHCR не публикует); reverse-proxy для
+   `.env` с правами `600`; образ astro — либо `ghcr.io/<owner>/astro-soul-astro:<тег>`
+   в `host-edge.yml` (Б-9а: release публикует его в GHCR), либо локальный
+   `astro-soul/astro:local` по разделу «Доставка образа astro» ниже;
+   reverse-proxy для
    `tg-astrosoul.ru` и `admin.tg-astrosoul.ru`. На `admin.*` проксирует
    `/api/` на API **без обрезки префикса** (`proxy_pass http://api:8080;`,
    без завершающего `/`).
@@ -129,6 +130,10 @@ CI собирает образы и выкладывает их; этот фай
        image: ghcr.io/<owner в нижнем регистре>/astro-soul-web:${RELEASE_TAG}
        ports:
          - '127.0.0.1:8081:8080'
+     astro:  # Б-9а: сайдкар публикует release (см. «Доставка образа astro»)
+       image: ghcr.io/<owner в нижнем регистре>/astro-soul-astro:${RELEASE_TAG}
+     admin:  # Б-2: панель выкладывается отдельным шагом в конце деплоя
+       image: ghcr.io/<owner в нижнем регистре>/astro-soul-admin:${RELEASE_TAG}
    ```
    Имена GHCR — только в нижнем регистре: логин `AHdrOHchik` в имени образа
    пишется `ahdrohchik`. Release публикует образы под нижним регистром
@@ -143,7 +148,8 @@ CI собирает образы и выкладывает их; этот фай
    С порта `127.0.0.1:8081` должен отвечать health-контракт (`status` и `db`)
    по `/api/v1/health`. В шаблоне выше это web-прокси; допустима и схема, где
    на 8081 выведен сам api (web — на 8080): контракт от этого не меняется.
-4. Подготовь `/var/www/admin` (владелец `deploy`) — туда rsync'ится статика.
+4. Админка больше не rsync'ится: `/var/www/admin` не нужен (Б-2, см. раздел
+   «Админка: деплой сервисом compose»).
 5. `make release TAG=<tag> BOOTSTRAP=1` → approve в environment → проверь в
    summary тег и отпечатки образов; артефакт `admin-dist` обязан пройти страж
    мока.
@@ -154,17 +160,21 @@ CI собирает образы и выкладывает их; этот фай
    изменение без `X-Admin-CSRF` → `403`; лог миграций
    `/srv/astro-soul/var/log/deploy/migrate-<tag>-*.log`.
 
-## Доставка образа astro (bootstrap)
+## Доставка образа astro (Б-9а: GHCR по умолчанию, bootstrap — запасной путь)
 
-`astro` — единственный образ, который deploy не качает из registry: его нет
-в GHCR (и в Docker Hub тоже), он готовится один раз на bootstrap. Deploy
-проверяет его наличие до скачивания остального и останавливается с ошибкой
-«образ astro-soul/astro:… не найден на сервере», если образа нет.
+С Б-9а `release.yml` собирает `docker/astro.Dockerfile` и публикует
+`ghcr.io/<owner>/astro-soul-astro:<тег>` тем же тегом, что api/web. Достаточно
+блока `astro: image: ghcr.io/<owner>/astro-soul-astro:${RELEASE_TAG}` в
+`deploy/host-edge.yml` — deploy сам скачает образ с повторами, ручных шагов нет.
 
-Тег: базовый compose ждёт `astro-soul/astro:local` (`IMAGE_TAG:-local`).
-Если образ называется иначе — пропиши `IMAGE_TAG=<тег>` в `/srv/astro-soul/.env`.
+Bootstrap-путь остаётся запасным (старые теги, нет доступа к GHCR): deploy
+принимает и локальный `astro-soul/astro:local` (`IMAGE_TAG:-local` в базовом
+compose; своё имя — через `IMAGE_TAG` в `/srv/astro-soul/.env`). Проверка
+наличия идёт до скачивания остального; если нет ни GHCR-тега, ни локального
+образа, deploy останавливается с ошибкой «образ astro-soul/astro:… не найден
+на сервере».
 
-Три способа доставить:
+Три способа доставить вручную:
 
 1. Образ уже есть, но с другим тегом:
    ```sh
@@ -251,6 +261,7 @@ curl -fsS http://127.0.0.1:8081/api/v1/health   # проверить тело: s
   сервера, а не кода. Пока правило одно: клиентский IP берётся из последнего
   хопа, подделанный заголовок не проходит.
 - `deploy/host-edge.yml` живёт только на сервере (host-specific), в репозитории
-  его нет. Deploy сам скачивает недостающие образы `api`/`web` (и `postgres`/
-  `redis`) с повторами; `astro` остаётся локальным с bootstrap, `admin` —
-  в профиле и деплоем не требуется.
+  его нет. Deploy сам скачивает недостающие образы `api`/`web`/`astro`/`admin`
+  (и `postgres`/`redis`) с повторами; `astro` совместим и с локальным
+  `astro-soul/astro:local` из bootstrap (Б-9а), `admin` выкладывается
+  отдельным шагом в конце (Б-2).
