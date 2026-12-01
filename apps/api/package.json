@@ -16,7 +16,8 @@
     "compat:dry-run": "tsx scripts/compat-dry-run.ts",
     "plans:set-price": "tsx scripts/set-plan-price.ts",
     "plans:set-titles": "tsx scripts/set-plan-titles.ts",
-    "payments:diagnose": "tsx scripts/payments-diagnose.ts"
+    "payments:diagnose": "tsx scripts/payments-diagnose.ts",
+    "grants:diagnose": "tsx scripts/grants-diagnose.ts"
   },
   "dependencies": {
     "@astro-soul/shared": "workspace:*",

@@ -81,6 +81,9 @@ interface Budget {
   readonly reportId: string;
   costRub: number;
   attempts: number;
+  /** Сумма токенов за все вызовы года — для лога, не для решений. */
+  tokensIn: number;
+  tokensOut: number;
 }
 
 interface SectionWrite {
@@ -158,7 +161,12 @@ export class SolarService {
     idempotencyHeader: string | undefined,
     body: unknown,
   ): Promise<SolarView> {
-    const idempotencyKey = parseIdempotencyKey(idempotencyHeader);
+    // Причина отказа — своя (`solar_request_invalid`): контракт года обещает
+    // `details.reason`, по которому клиент отличает «нет заголовка» от «нет
+    // карты» и от «год уже есть».
+    const idempotencyKey = parseIdempotencyKey(idempotencyHeader, {
+      reason: 'solar_request_invalid',
+    });
     const input = parseSolarRequest(body);
     const userId = this.users.userIdFor(auth.telegramUserId);
 
@@ -235,7 +243,17 @@ export class SolarService {
       throw validationFailed({
         message: 'Карта года на этот солярный год уже собрана — открой её',
         reason: 'solar_already_exists',
-        details: { reason: 'solar_already_exists', report_id: existing.id, status: existing.status },
+        // `solar_id` обязателен рядом с `report_id` (итерация 50): открывается
+        // год именно по нему (`GET /solar/{solar_id}` принимает
+        // `solar_returns.id`, а не `reports.id`). Без него клиент получал
+        // «год уже есть» и не мог его открыть: собрать `solar_id` из
+        // `report_id` нельзя — это другой объект, и маршрут ответил бы `404`.
+        details: {
+          reason: 'solar_already_exists',
+          report_id: existing.id,
+          solar_id: solar.id,
+          status: existing.status,
+        },
       });
     }
 
@@ -306,6 +324,7 @@ export class SolarService {
             reason: 'solar_already_exists',
             details: {
               reason: 'solar_already_exists',
+              solar_id: solar.id,
               ...(existing === null ? {} : { report_id: existing.id, status: existing.status }),
             },
           });
@@ -322,6 +341,7 @@ export class SolarService {
           details: {
             reason: 'solar_already_exists',
             report_id: inFlight.id,
+            solar_id: error.solarId,
             status: inFlight.status,
           },
         });
@@ -446,7 +466,7 @@ export class SolarService {
   // --- конвейер -------------------------------------------------------------
 
   private async run(reportId: string): Promise<void> {
-    const budget: Budget = { reportId, costRub: 0, attempts: 0 };
+    const budget: Budget = { reportId, costRub: 0, attempts: 0, tokensIn: 0, tokensOut: 0 };
     const sectionStatus: Partial<Record<SolarSectionKey, 'ok' | 'regenerated' | 'failed'>> = {};
     const validation: ValidationEntry[] = [];
     const normalization: Record<string, { normalized: string[]; warnings: string[] }> = {};
@@ -522,7 +542,12 @@ export class SolarService {
         report_id: reportId,
         solar_id: solar.id,
         attempts: budget.attempts,
+        // Фактические токены и стоимость года (итерация 50). До этого в логе
+        // была только оценка по объёму текста; теперь — то, что вернул
+        // провайдер, сумму по всем вызовам года.
         cost_rub: budget.costRub,
+        tokens_in: budget.tokensIn,
+        tokens_out: budget.tokensOut,
         sections: sections.length,
         chars: sections.map((section) => section.body_md.length),
         houses_reliable: housesReliable,
@@ -541,6 +566,8 @@ export class SolarService {
         code,
         attempts: budget.attempts,
         cost_rub: budget.costRub,
+        tokens_in: budget.tokensIn,
+        tokens_out: budget.tokensOut,
         error: error instanceof Error ? error.message : String(error),
       });
 
@@ -783,6 +810,10 @@ export class SolarService {
     const response = await this.llm.complete({ messages });
     budget.costRub = Math.round((budget.costRub + response.usage.costRub) * 10_000) / 10_000;
     budget.attempts += 1;
+    // Токены копим рядом со стоимостью: в лог идут оба числа, а в `reports`
+    // они уже пишутся `addCost` — тот же счётчик, что у разбора, второго нет.
+    budget.tokensIn += response.usage.promptTokens;
+    budget.tokensOut += response.usage.completionTokens;
 
     await this.reports.addCost(
       budget.reportId,

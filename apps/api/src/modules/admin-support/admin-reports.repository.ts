@@ -19,6 +19,17 @@ export interface AdminReportRow {
   /** `reports.attempts` — сколько попыток генерации уже было (не лимит). */
   readonly attempts: number;
   readonly llm_cost_rub: string;
+  /**
+   * Год соляра (итерация 50). `null` — обычный разбор или совместимость.
+   *
+   * Зачем в админке. `kind = 'solar'` в списке уже показывался, но одна и та
+   * же карта встречается в нём несколько раз (2026, 2027…) — без даты года
+   * поддержка видит «три одинаковых разбора», а не «три разных года». Вопрос
+   * «за какой год» задают первым, поэтому год идёт отдельной строкой рядом с
+   * `solar_id`, а не склеивается с `kind`.
+   */
+  readonly solar_id: string | null;
+  readonly solar_year_start: string | null;
   readonly created_at: Date;
   readonly updated_at: Date;
 }
@@ -30,9 +41,26 @@ export interface AdminReportFilter {
   readonly limit: number;
 }
 
-const COLUMNS = `id::text AS id, user_id::text AS user_id, chart_id::text AS chart_id,
-  kind::text AS kind, status::text AS status, error_code, attempts, llm_cost_rub::text,
-  created_at, updated_at`;
+/**
+ * Колонки с префиксом `r.`: к `reports` присоединяется `solar_returns`, и без
+ * префикса `id`/`created_at` стали бы неоднозначными.
+ *
+ * `LEFT JOIN ... ON sr.id = r.solar_return_id` — не `JOIN` через `chart_id`:
+ * годы одной карты различаются именно ссылкой, и только она даёт «этот разбор —
+ * за 2027». Старые строки соляров (до 0042) ссылку не имеют — `null`, и это
+ * честно: года у них нет.
+ *
+ * Год отдаётся датой `YYYY-MM-DD` в UTC, а не полным `timestamptz`: панель
+ * печатает его строкой заголовка, и время в ней читалось бы как ошибка
+ * (а `::text` на `timestamptz` к тому же зависит от пояса сессии).
+ */
+const COLUMNS = `r.id::text AS id, r.user_id::text AS user_id, r.chart_id::text AS chart_id,
+  r.kind::text AS kind, r.status::text AS status, r.error_code, r.attempts, r.llm_cost_rub::text,
+  r.solar_return_id::text AS solar_id,
+  to_char(sr.solar_year_start AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS solar_year_start,
+  r.created_at, r.updated_at`;
+
+const FROM = `reports r LEFT JOIN solar_returns sr ON sr.id = r.solar_return_id`;
 
 @Injectable()
 export class AdminReportsRepository {
@@ -45,11 +73,11 @@ export class AdminReportsRepository {
   async list(filter: AdminReportFilter): Promise<{ rows: readonly AdminReportRow[]; truncated: boolean }> {
     const rows = await this.db.query<AdminReportRow>(
       `SELECT ${COLUMNS}
-         FROM reports
-        WHERE ($1::text IS NULL OR status::text = $1)
-          AND ($2::text IS NULL OR kind::text = $2)
-          AND ($3::uuid IS NULL OR user_id = $3::uuid)
-        ORDER BY updated_at DESC, id
+         FROM ${FROM}
+        WHERE ($1::text IS NULL OR r.status::text = $1)
+          AND ($2::text IS NULL OR r.kind::text = $2)
+          AND ($3::uuid IS NULL OR r.user_id = $3::uuid)
+        ORDER BY r.updated_at DESC, r.id
         LIMIT $4`,
       [filter.status, filter.kind, filter.userId, filter.limit + 1],
     );
@@ -58,7 +86,7 @@ export class AdminReportsRepository {
   }
 
   async byId(id: string): Promise<AdminReportRow | null> {
-    return this.db.queryOne<AdminReportRow>(`SELECT ${COLUMNS} FROM reports WHERE id = $1`, [id]);
+    return this.db.queryOne<AdminReportRow>(`SELECT ${COLUMNS} FROM ${FROM} WHERE r.id = $1`, [id]);
   }
 
   /**
@@ -77,7 +105,7 @@ export class AdminReportsRepository {
     id: string,
   ): Promise<AdminReportRow | null | 'not_failed'> {
     const current = await client.query<AdminReportRow>(
-      `SELECT ${COLUMNS} FROM reports WHERE id = $1 FOR UPDATE`,
+      `SELECT ${COLUMNS} FROM ${FROM} WHERE r.id = $1 FOR UPDATE OF r`,
       [id],
     );
     const row = current.rows[0];
@@ -90,18 +118,31 @@ export class AdminReportsRepository {
       return 'not_failed';
     }
 
-    const updated = await client.query<AdminReportRow>(
-      `UPDATE reports
+    // Два шага, а не `UPDATE ... RETURNING`: `RETURNING` видит только саму
+    // таблицу `reports`, а в ответе нужны год соляра и `solar_id` из
+    // `solar_returns`. Строка уже заблокирована `FOR UPDATE OF r` выше, так что
+    // между `UPDATE` и дочитыванием её никто не изменит.
+    const updated = await client.query<{ id: string }>(
+      `UPDATE reports r
           SET status = 'queued',
               error_code = NULL,
               started_at = NULL,
               finished_at = NULL,
               updated_at = now()
-        WHERE id = $1
-        RETURNING ${COLUMNS}`,
+        WHERE r.id = $1
+        RETURNING r.id`,
       [id],
     );
 
-    return updated.rows[0] ?? null;
+    if (updated.rows[0] === undefined) {
+      return null;
+    }
+
+    const fresh = await client.query<AdminReportRow>(
+      `SELECT ${COLUMNS} FROM ${FROM} WHERE r.id = $1`,
+      [id],
+    );
+
+    return fresh.rows[0] ?? null;
   }
 }

@@ -1,7 +1,9 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
 import { INIT_DATA_HEADER } from '../src/modules/auth/init-data';
 import { AccessCodesService } from '../src/modules/grants/access-codes.service';
+import { JsonLogger } from '../src/common/logger';
+import { ReportsRepository } from '../src/modules/reports/reports.repository';
 import { createTestContext, truncateAll, type TestContext } from './test-app';
 import { signInitData } from './init-data-fixture';
 import { FICTIONAL_USER, TEST_BOT_TOKEN } from './test-env';
@@ -16,6 +18,8 @@ import {
 import { SOLAR_UNKNOWN_TIME_CAVEAT } from '../src/modules/solar/solar-facts';
 import type { LlmProvider, LlmRequest, LlmResponse } from '../src/modules/llm/llm.client';
 import { costRubOf } from '../src/config/llm-models';
+import { PROMPT_VERSION } from '../src/modules/reports/prompts';
+import { STRUCTURE_VERSION } from '../src/modules/reports/validators';
 
 /**
  * Карта года (соляр) на настоящем Postgres — итерация 48.
@@ -134,6 +138,22 @@ function orderSolar(
     .send(chartId === undefined ? {} : { chart_id: chartId });
 }
 
+/**
+ * Заказ с произвольным (в том числе отсутствующим) `Idempotency-Key`.
+ *
+ * `orderSolar` всегда ставит заголовок — он проверяет успешные сценарии. Здесь
+ * нужны именно отказы по ключу, поэтому заголовок управляемый: `null` —
+ * не отправлять вовсе.
+ */
+function orderSolarWithKey(chartId: string, key: string | null): request.Test {
+  const test = request(ctx.app.getHttpServer())
+    .post('/api/v1/solar')
+    .set(INIT_DATA_HEADER, initDataFor())
+    .send({ chart_id: chartId });
+
+  return key === null ? test : test.set('Idempotency-Key', key);
+}
+
 function readSolar(solarId: string, id: number = USER_ID): request.Test {
   return request(ctx.app.getHttpServer())
     .get(`/api/v1/solar/${solarId}`)
@@ -150,6 +170,8 @@ interface SolarBody {
   readonly is_paid: boolean;
   readonly solar_year_start: string;
   readonly solar_year_end: string;
+  /** Местное время возврата по поясу карты (строка для экрана). */
+  readonly return_local: string | null;
 }
 
 /** Ждём готовности по `GET`, а не по БД: проверяем маршрут, а не строку. */
@@ -449,5 +471,265 @@ describe('провал генерации', () => {
     );
     // Повтор не создал второй год: тот же солярный год — одна строка.
     expect(rows[0]?.count).toBe('1');
+  });
+});
+
+describe('Idempotency-Key заказа года (итерация 50)', () => {
+  /**
+   * Пять случаев, каждый из которых до правки был дырой:
+   *   • без заголовка маршрут отвечал `422` без причины — клиент не отличал
+   *     «нет ключа» от «нет карты»;
+   *   • пустая строка и строка из пробелов — тот же «нет ключа», но приходили
+   *     от старых сборок клиента;
+   *   • ключ длиннее 64 и ключ из одного символа проходили бы как валидные:
+   *     `a` — это не ключ, а обрезанный заголовок или самодельный счётчик,
+   *     который повторится у другого заказа и превратит его в «повтор первого».
+   *
+   * Ни один из отказов не должен создавать заказ или строку года: `422`
+   * приходит до постановки в очередь.
+   */
+  const cases: readonly { readonly name: string; readonly key: string | null }[] = [
+    { name: 'без заголовка', key: null },
+    { name: 'пустая строка', key: '' },
+    { name: 'строка из пробелов', key: '   ' },
+    { name: 'длиннее 64 символов', key: 'k'.repeat(65) },
+    { name: 'из одного символа', key: 'a' },
+  ];
+
+  for (const testCase of cases) {
+    it(`${testCase.name} → 422 solar_request_invalid, заказа нет`, async () => {
+      const chartId = await buildChart();
+      await giveGrant();
+
+      const response = await orderSolarWithKey(chartId, testCase.key).expect(422);
+
+      expect(response.body.code).toBe('VALIDATION_FAILED');
+      expect(response.body.details?.reason).toBe('solar_request_invalid');
+      // Поле названо так же, как в остальных 422 маршрута: клиент подсвечивает
+      // именно его, а не «что-то не то».
+      expect(response.body.details?.field_errors?.[0]?.field).toBe('Idempotency-Key');
+
+      const reports = await ctx.db.query<{ count: string }>(
+        `SELECT count(*)::text AS count FROM reports WHERE kind = 'solar'`,
+      );
+      expect(reports[0]?.count).toBe('0');
+
+      const solar = await ctx.db.query<{ count: string }>(
+        `SELECT count(*)::text AS count FROM solar_returns`,
+      );
+      expect(solar[0]?.count).toBe('0');
+    });
+  }
+
+  it('два символа — уже ключ: заказ проходит', async () => {
+    const chartId = await buildChart();
+    await giveGrant();
+
+    // Граница снизу проверяется явно: без неё «от 2» можно случайно сделать
+    // «от 3» и сломать чужие ключи вида `ab`.
+    const accepted = await orderSolarWithKey(chartId, 'ab').expect(202);
+    const body = await waitForSolar(accepted.body.solar_id as string);
+
+    expect(body.status).toBe('ready');
+  });
+});
+
+describe('упавший год и повторный заказ (п. 4 итерации 50)', () => {
+  it('`solar_already_exists` несёт оба id, и год открывается по `solar_id`', async () => {
+    const chartId = await buildChart();
+    await giveGrant();
+    const accepted = await orderSolar(chartId, 'both-ids-1').expect(202);
+    await waitForSolar(accepted.body.solar_id as string);
+
+    // Другой ключ — значит, запрос не «повтор», а новый заказ на тот же год.
+    const repeat = await orderSolar(chartId, 'both-ids-2').expect(422);
+
+    expect(repeat.body.details?.reason).toBe('solar_already_exists');
+    // Оба идентификатора рядом: по `report_id` год не открывается (`404`), и
+    // клиенту не из чего собрать ссылку. Выбранное решение — аддитивное поле
+    // `solar_id` (контракт 1.7.1), а не приём `report_id` в `GET /solar/{id}`:
+    // маршрут остаётся про соляр, и после пересборки старая ссылка не ведёт на
+    // провалившийся заказ.
+    expect(repeat.body.details?.report_id).toBe(accepted.body.report_id);
+    expect(repeat.body.details?.solar_id).toBe(accepted.body.solar_id);
+
+    const bySolar = await readSolar(repeat.body.details.solar_id as string).expect(200);
+    expect(bySolar.body.solar_id).toBe(accepted.body.solar_id);
+  });
+
+  it('упавший год не тратит право дважды: одно право — один готовый год', async () => {
+    const chartId = await buildChart();
+    const grantId = await giveGrant();
+
+    forbidden = true;
+    const failedOrder = await orderSolar(chartId, 'double-spend-1').expect(202);
+    expect((await waitForSolar(failedOrder.body.solar_id as string)).status).toBe('failed');
+
+    forbidden = false;
+    const retry = await orderSolar(chartId, 'double-spend-2').expect(202);
+    expect((await waitForSolar(retry.body.solar_id as string)).status).toBe('ready');
+
+    // Одно право: занято и погашено одним и тем же разбором. Второго права не
+    // появилось, и «бесплатная пересборка» не выдала лишнего.
+    const grants = await ctx.db.query<{ count: string }>(
+      `SELECT count(*)::text AS count FROM grants WHERE user_id = (SELECT id FROM users WHERE telegram_id = $1)`,
+      [String(USER_ID)],
+    );
+    expect(grants[0]?.count).toBe('1');
+
+    const grant = await ctx.db.queryOne<{ consumed_at: Date | null; report_id: string | null }>(
+      `SELECT consumed_at, report_id::text AS report_id FROM grants WHERE id = $1`,
+      [grantId],
+    );
+    expect(grant?.report_id).toBe(retry.body.report_id);
+    expect(grant?.consumed_at).not.toBeNull();
+  });
+});
+
+describe('два готовых года на одну карту (миграция 0043)', () => {
+  it('второй готовый год не падает на индексе, а «один разбор на карту» остаётся', async () => {
+    const chartId = await buildChart();
+    await giveGrant();
+    const accepted = await orderSolar(chartId, 'year-two-1').expect(202);
+    const first = await waitForSolar(accepted.body.solar_id as string);
+    expect(first.status).toBe('ready');
+
+    // Следующий год появляется через год — в тесте это одна вставка: копия
+    // строки `solar_returns` со сдвигом даты и разбор на неё. Ровно это делает
+    // код, когда человек заказывает год повторно через год.
+    const nextYear = await ctx.db.queryOne<{ id: string }>(
+      `INSERT INTO solar_returns
+         (chart_id, user_id, solar_year_start, solar_year_end, natal_sun_longitude,
+          return_sun_longitude, place_label, houses_reliable, tz, engine_version, chart_data, lat, lon)
+       SELECT chart_id, user_id, solar_year_start + interval '1 year',
+              solar_year_end + interval '1 year', natal_sun_longitude,
+              return_sun_longitude, place_label, houses_reliable, tz, engine_version, chart_data, lat, lon
+         FROM solar_returns
+        WHERE id = $1
+       RETURNING id::text AS id`,
+      [first.solar_id],
+    );
+
+    const secondReport = await ctx.db.queryOne<{ id: string }>(
+      `INSERT INTO reports
+         (chart_id, user_id, kind, status, solar_return_id, prompt_version, report_structure_version)
+       SELECT chart_id, user_id, 'solar', 'ready', $2, prompt_version, report_structure_version
+         FROM reports
+        WHERE id = $1
+       RETURNING id::text AS id`,
+      [first.report_id, nextYear?.id],
+    );
+
+    expect(secondReport?.id).toBeTruthy();
+
+    const readySolar = await ctx.db.query<{ count: string }>(
+      `SELECT count(*)::text AS count FROM reports WHERE chart_id = $1 AND kind = 'solar' AND status = 'ready'`,
+      [chartId],
+    );
+    expect(readySolar[0]?.count).toBe('2');
+
+    // Сужая индекс, важно не потерять исходное правило: два готовых **разбора**
+    // на одну карту по-прежнему запрещены.
+    const second = await ctx.db.queryOne<{ id: string }>(
+      `INSERT INTO reports (chart_id, user_id, kind, status, prompt_version, report_structure_version)
+       VALUES ($1, (SELECT id FROM users WHERE telegram_id = $2), 'report', 'ready', $3, $4)
+       RETURNING id::text AS id`,
+      [chartId, String(USER_ID), PROMPT_VERSION, STRUCTURE_VERSION],
+    );
+    expect(second?.id).toBeTruthy();
+
+    const duplicate = await ctx.db
+      .query(
+        `INSERT INTO reports (chart_id, user_id, kind, status, prompt_version, report_structure_version)
+         VALUES ($1, (SELECT id FROM users WHERE telegram_id = $2), 'report', 'ready', $3, $4)`,
+        [chartId, String(USER_ID), PROMPT_VERSION, STRUCTURE_VERSION],
+      )
+      .then(() => null)
+      .catch((error: unknown) => error);
+
+    expect(duplicate).not.toBeNull();
+    expect(String((duplicate as Error).message)).toContain('reports_one_ready_per_chart_kind');
+  });
+});
+
+describe('стоимость года — из того же счётчика, что разбор (п. 7)', () => {
+  it('`solar_ready` пишет токены, а `reports` — тот же месячный счётчик', async () => {
+    const chartId = await buildChart();
+    await giveGrant();
+
+    const captured: { message: string; fields: Record<string, unknown> }[] = [];
+    const spy = vi
+      .spyOn(JsonLogger.prototype, 'info')
+      .mockImplementation(function (
+        this: JsonLogger,
+        message: string,
+        fields?: Record<string, unknown>,
+      ) {
+        captured.push({ message, fields: fields ?? {} });
+      });
+
+    try {
+      const accepted = await orderSolar(chartId, 'tokens-1').expect(202);
+      const body = await waitForSolar(accepted.body.solar_id as string);
+      expect(body.status).toBe('ready');
+    } finally {
+      spy.mockRestore();
+    }
+
+    const ready = captured.find((entry) => entry.message === 'solar_ready');
+    expect(ready).toBeDefined();
+    // Год — это несколько вызовов модели (по главе), поэтому токены суммируются
+    // по всем: 5 глав × 700/400 в фикстуре.
+    expect(ready?.fields['tokens_in']).toBe(5 * 700);
+    expect(ready?.fields['tokens_out']).toBe(5 * 400);
+    expect(Number(ready?.fields['cost_rub'])).toBeGreaterThan(0);
+
+    // Тот же счётчик, что у разбора: колонки `reports`, а не отдельная таблица
+    // расходов года. Отдельного потолка для года не вводится.
+    const row = await ctx.db.queryOne<{ tokens_in: string; tokens_out: string; cost: string }>(
+      `SELECT llm_tokens_in::text AS tokens_in, llm_tokens_out::text AS tokens_out,
+              llm_cost_rub::text AS cost
+         FROM reports
+        WHERE kind = 'solar' AND status = 'ready'`,
+    );
+    expect(Number(row?.tokens_in)).toBe(5 * 700);
+    expect(Number(row?.tokens_out)).toBe(5 * 400);
+    expect(Number(row?.cost)).toBeGreaterThan(0);
+
+    const monthCost = await ctx.app.get(ReportsRepository).monthCostRub();
+    expect(monthCost).toBeGreaterThanOrEqual(Number(row?.cost));
+  });
+});
+
+describe('местное время возврата не зависит от пояса устройства (п. 8)', () => {
+  it('`return_local` считается по поясу карты, а заголовки устройства его не меняют', async () => {
+    const chartId = await buildChart();
+    await giveGrant();
+    const accepted = await orderSolar(chartId, 'tz-1').expect(202);
+    const body = await waitForSolar(accepted.body.solar_id as string);
+
+    expect(body.status).toBe('ready');
+    expect(body.return_local).not.toBeNull();
+    // Пояс устройства приходит (если приходит) заголовком; сервер обязан его
+    // игнорировать — иначе у человека в Токио и в Москве был бы разный момент
+    // возврата для одной и той же карты.
+    const other = await request(ctx.app.getHttpServer())
+      .get(`/api/v1/solar/${body.solar_id}`)
+      .set(INIT_DATA_HEADER, initDataFor())
+      .set('X-Timezone', 'Asia/Tokyo')
+      .set('X-Timezone-Offset', '540')
+      .expect(200);
+
+    expect(other.body.return_local).toBe(body.return_local);
+    expect(other.body.solar_year_start).toBe(body.solar_year_start);
+
+    // И это именно местное время карты, а не сервера: та же строка, собранная
+    // по `Europe/Moscow`, совпадает, а по `UTC` (пояс машины, где идут тесты) —
+    // нет. Если бы сервис форматировал дату поясом процесса, вторая проверка
+    // упала бы на машине в UTC.
+    const yearStart = new Date(body.solar_year_start);
+    const options: Intl.DateTimeFormatOptions = { timeStyle: 'short', dateStyle: 'long' };
+    expect(body.return_local).toBe(yearStart.toLocaleString('ru-RU', { ...options, timeZone: 'Europe/Moscow' }));
+    expect(body.return_local).not.toBe(yearStart.toLocaleString('ru-RU', { ...options, timeZone: 'UTC' }));
   });
 });

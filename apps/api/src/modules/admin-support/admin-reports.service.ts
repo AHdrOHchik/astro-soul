@@ -19,6 +19,13 @@ export interface AdminReportSummary {
   readonly error_code: string | null;
   readonly attempts: number;
   readonly cost_rub: number;
+  /** `solar_returns.id` — `null` для разбора и совместимости (1.7.1). */
+  readonly solar_id: string | null;
+  /**
+   * Начало солярного года (`YYYY-MM-DD`, UTC) — `null` для разбора, для
+   * совместимости и для соляров до 0042 (у них нет `solar_return_id`).
+   */
+  readonly solar_year_start: string | null;
   readonly created_at: string;
   readonly updated_at: string;
 }
@@ -137,6 +144,10 @@ export class AdminReportsService {
       error_code: row.error_code,
       attempts: row.attempts,
       cost_rub: Math.round(Number(row.llm_cost_rub) * 10_000) / 10_000,
+      // Год отдельными полями, а не склейкой в `kind`: панель показывает его
+      // строкой рядом со статусом, а фильтр `kind=solar` остаётся прежним.
+      solar_id: row.solar_id,
+      solar_year_start: row.solar_year_start,
       created_at: row.created_at.toISOString(),
       updated_at: row.updated_at.toISOString(),
     };

@@ -9,6 +9,7 @@ import { EngagementService } from '../engagement/engagement.service';
 import { APP_ENV } from '../../config/env.module';
 import type { AppEnv } from '../../config/env';
 import { AdminSessionService } from '../admin-auth/admin-session.service';
+import { GrantsRepository } from '../grants/grants.repository';
 
 /** Через сколько минут недоставленный товар считаем поводом для возврата. */
 export const REFUND_AFTER_MINUTES = 10;
@@ -59,7 +60,8 @@ export type JobName =
   | 'forecast_nightly'
   | 'forecast_push'
   | 'push_share_retention'
-  | 'admin_sessions_cleanup';
+  | 'admin_sessions_cleanup'
+  | 'stale_reports_reaper';
 
 export const JOB_NAMES: readonly JobName[] = [
   'subscriptions_downgrade',
@@ -71,6 +73,7 @@ export const JOB_NAMES: readonly JobName[] = [
   'forecast_push',
   'push_share_retention',
   'admin_sessions_cleanup',
+  'stale_reports_reaper',
 ];
 
 export type MutableJobRunResult = { -readonly [K in keyof JobRunResult]: JobRunResult[K] };
@@ -121,6 +124,14 @@ export interface JobRunResult {
    * Дальше строка не значит ничего, кроме риска.
    */
   readonly admin_sessions_purged: number;
+  /**
+   * Брошенные заказы, переведённые в `failed` реапером (итерация 50).
+   *
+   * Ноль — не «джоб не работал», а «все живые»: реапер трогает только то, что
+   * молчит дольше `STALE_REPORT_MINUTES`, и повторный запуск ничего не
+   * находит, потому что переведённая строка из выборки уже вышла.
+   */
+  readonly stale_reports_reaped: number;
 }
 
 /**
@@ -145,6 +156,10 @@ export class JobsService {
     @Inject(EngagementService) private readonly engagement: EngagementService,
     @Inject(APP_ENV) private readonly env: AppEnv,
     @Inject(AdminSessionService) private readonly adminSessions: AdminSessionService,
+    // Возврат занятого права — тем же `releaseClaim`, что и при провале
+    // генерации (`AccessService.releaseReportGrant` его делегирует). Второй
+    // реализации «вернуть права» в джобе быть не должно.
+    @Inject(GrantsRepository) private readonly grants: GrantsRepository,
     @Inject(JsonLogger) private readonly logger: JsonLogger,
   ) {}
 
@@ -184,6 +199,7 @@ export class JobsService {
       push_runs_purged: 0,
       share_cards_purged: 0,
       admin_sessions_purged: 0,
+      stale_reports_reaped: 0,
     };
 
     if (pick('subscriptions_downgrade')) {
@@ -245,6 +261,12 @@ export class JobsService {
       const purged = await this.cleanupPushAndShare();
       result.push_runs_purged = purged.pushRuns;
       result.share_cards_purged = purged.shareCards;
+    }
+
+    if (pick('stale_reports_reaper')) {
+      // Первым в прогоне: реапер возвращает занятые права, и остальные джобы
+      // должны видеть уже освобождённое состояние, а не прошлое.
+      result.stale_reports_reaped = await this.reapStaleReports();
     }
 
     if (pick('admin_sessions_cleanup')) {
@@ -309,6 +331,121 @@ export class JobsService {
     }
 
     return { processed, rejected };
+  }
+
+  /**
+   * `stale_reports_reaper` (итерация 50): брошенный заказ — в `failed`, право
+   * обратно человеку.
+   *
+   * Дефект, который это закрывает. Право на разбор занимается на заказе
+   * (`grants.report_id`, 1.6.20) и гасится только на `ready`. Если процесс
+   * воркера упал между этими двумя точками (перезапуск деплоя, OOM, падение
+   * провайдера мимо обработчика), заказ навсегда остаётся `queued/planning/
+   * writing`. Следствия для человека с оплаченным доступом:
+   *   • `GET /reports/{id}` вечно `pending`, текста нет;
+   *   • `POST /reports` отвечает существующим заказом («пока собирается»), а не
+   *     новой попыткой;
+   *   • `Me.report_access` говорит `available: true, source: single_report` —
+   *     по занятому праву (`claimedForChart`), а купить заново мешает
+   *     `422 report_already_owned`. То есть **ни получить, ни купить**.
+   *
+   * Почему это делает джоб, а не таймер в процессе. Воркера, который умер,
+   * уже нет — «дочинить свой заказ» ему нечем; нужен наблюдатель снаружи.
+   * Планировщика не заводим: джоб едет в общем прогоне крона
+   * (`POST /internal/jobs/run`, он же `?job=stale_reports_reaper`).
+   *
+   * Идемпотентность — три свойства:
+   *   1. условие по `updated_at`, а не по `created_at`: живой разбор трогает
+   *      строку на каждом шаге (`saveProgress`, `addCost`), поэтому «молчит
+   *      дольше N минут» = «процесса больше нет»;
+   *   2. перевод в `failed` уводит строку из выборки: повторный прогон её уже
+   *      не найдёт и счётчик вернёт ноль;
+   *   3. `FOR UPDATE SKIP LOCKED` — два экземпляра крона (деплой) не подерутся
+   *      за одну строку: второй просто не увидит её в этом прогоне.
+   *
+   * Возврат права — `grants.releaseClaim`: только занятое и **не** погашенное
+   * (`consumed_at IS NULL`). У готового разбора возвращать нечего, и это
+   * правильно: текст у человека уже есть.
+   */
+  private async reapStaleReports(): Promise<number> {
+    const minutes = this.env.STALE_REPORT_MINUTES;
+
+    const stale = await this.db.query<{
+      id: string;
+      kind: string;
+      age_minutes: number;
+      grant_claimed: boolean;
+    }>(
+      `WITH stale AS (
+         SELECT id, kind::text AS kind,
+                GREATEST(0, round(extract(epoch from now() - updated_at) / 60))::int AS age_minutes
+           FROM reports
+          WHERE status IN ('queued', 'planning', 'writing')
+            AND updated_at < now() - make_interval(mins => $1)
+          ORDER BY updated_at
+          LIMIT $2
+          FOR UPDATE SKIP LOCKED
+       ), reaped AS (
+         UPDATE reports r
+            SET status = 'failed',
+                error_code = 'stale',
+                updated_at = now()
+           FROM stale s
+          WHERE r.id = s.id
+          RETURNING r.id
+       )
+       SELECT s.id, s.kind, s.age_minutes,
+              EXISTS (
+                SELECT 1 FROM grants g
+                 WHERE g.report_id = s.id AND g.consumed_at IS NULL
+              ) AS grant_claimed
+         FROM stale s
+         JOIN reaped r ON r.id = s.id`,
+      [minutes, BATCH],
+    );
+
+    let released = 0;
+
+    for (const report of stale) {
+      let releasedNow = false;
+
+      try {
+        releasedNow = await this.grants.releaseClaim(report.id);
+        if (releasedNow) {
+          released += 1;
+        }
+      } catch (error) {
+        // Строка уже `failed` — разбор не станет «живее» от повторной попытки
+        // вернуть право. Пишем в лог и идём дальше: право вернёт следующий
+        // прогон (строка останется занятой, а `failed` её не разожмёт), или
+        // поддержка руками по `details.report_id`.
+        this.logger.error('report_grant_release_failed', {
+          report_id: report.id,
+          source: 'stale_reports_reaper',
+          error: error instanceof Error ? error.message : 'unknown',
+        });
+      }
+
+      this.logger.warn('report_reaped', {
+        report_id: report.id,
+        kind: report.kind,
+        age_minutes: report.age_minutes,
+        grant_claimed: report.grant_claimed,
+        grant_released: releasedNow,
+        threshold_minutes: minutes,
+        note: 'заказ молчал дольше порога — переведён в failed',
+      });
+    }
+
+    if (stale.length > 0) {
+      this.logger.info('stale_reports_reaper', {
+        found: stale.length,
+        grants_released: released,
+        threshold_minutes: minutes,
+      });
+    }
+
+    return stale.length;
   }
 
   /**
