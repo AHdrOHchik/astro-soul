@@ -36,6 +36,8 @@ export interface ReportRow {
   readonly updated_at: Date;
   readonly refunded_at: Date | null;
   readonly normalization: Record<string, SectionDiagnostics> | null;
+  /** Соляр, по которому написан год (итерация 48); у разбора — `null`. */
+  readonly solar_return_id: string | null;
 }
 
 export interface ChartRowForReport {
@@ -50,7 +52,8 @@ export interface ChartRowForReport {
 }
 
 const COLUMNS = `id, chart_id, user_id, kind::text AS kind, status::text AS status, chapters,
-  llm_cost_rub, error_code, teaser, model, created_at, updated_at, refunded_at, normalization`;
+  llm_cost_rub, error_code, teaser, model, created_at, updated_at, refunded_at, normalization,
+  solar_return_id`;
 
 @Injectable()
 export class ReportsRepository {
@@ -167,6 +170,11 @@ export class ReportsRepository {
       readonly structureVersion: string;
       /** Версия блока `chart_facts` в промпте (v1.1 — полная карта, v1.2 — отбор). */
       readonly chartFactsVersion: string;
+      /**
+       * Соляр, по которому пишется год (итерация 48). У полного разбора и
+       * совместимости — `undefined`: колонка остаётся `NULL`, и это правда.
+       */
+      readonly solarReturnId?: string | null;
     },
     /**
      * Транзакция вызывающего (итерация 47). Нужна заказу: строка разбора и
@@ -177,8 +185,8 @@ export class ReportsRepository {
   ): Promise<{ readonly row: ReportRow; readonly inserted: boolean }> {
     const sql = `INSERT INTO reports
          (chart_id, user_id, kind, status, idempotency_key, chart_hash, model, prompt_version,
-          report_structure_version, chart_facts_version)
-       VALUES ($1, $2, $3::report_kind, 'queued', $4, $5, $6, $7, $8, $9)
+          report_structure_version, chart_facts_version, solar_return_id)
+       VALUES ($1, $2, $3::report_kind, 'queued', $4, $5, $6, $7, $8, $9, $10)
        ON CONFLICT (user_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
        RETURNING ${COLUMNS}`;
 
@@ -192,6 +200,7 @@ export class ReportsRepository {
       input.promptVersion,
       input.structureVersion,
       input.chartFactsVersion,
+      input.solarReturnId ?? null,
     ];
 
     const inserted =

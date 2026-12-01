@@ -1,12 +1,22 @@
 """Астро-движок «Разбор личности».
 
 Публичный API — имена из SPEC: `calcChart`, `transitsFor`, `llmContext`,
-`renderWheel`, `hashInput`. Всё остальное — внутреннее.
+`renderWheel`, `hashInput`. Соляр (итерация 48) — `solarReturn`, `solarWindow`,
+`solarChart`, `aspectsToNatal`; натальный расчёт они не меняют.
 """
 
 from __future__ import annotations
 
 from .engine import EngineConfigError, calcChart, hashInput, llmContext, transitsFor
+from .solar import (
+    SolarChart,
+    SolarError,
+    SolarReturn,
+    aspectsToNatal,
+    solarChart,
+    solarReturn,
+    solarWindow,
+)
 from .types import (
     Aspect,
     Balances,
@@ -29,12 +39,19 @@ __all__ = [
     "EngineMode",
     "GeoPlace",
     "PlanetPosition",
+    "SolarChart",
+    "SolarError",
+    "SolarReturn",
     "TransitAspect",
     "TransitReport",
+    "aspectsToNatal",
     "calcChart",
     "hashInput",
     "llmContext",
     "renderWheel",
+    "solarChart",
+    "solarReturn",
+    "solarWindow",
     "transitsFor",
 ]
 

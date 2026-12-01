@@ -88,6 +88,9 @@ describe('report_access: одна сборка, одно решение', () => 
       'modules/entitlements/access.service.ts', // сама дверь (и `hasAccess`)
       'modules/me/me.service.ts', // `Me.report_access`
       'modules/reports/reports.service.ts', // заказ и `GET /reports/{id}`
+      // Итерация 48: заказ карты года спрашивает ту же дверь, а не свою
+      // копию решения. Право у года то же (`grants`), поэтому и вход один.
+      'modules/solar/solar.service.ts',
     ]);
   });
 
@@ -122,7 +125,10 @@ describe('report_access: одна сборка, одно решение', () => 
     const contract = readFileSync(join(__dirname, '../../../api.openapi.yaml'), 'utf8');
 
     // Необязательность — требование round45: старый клиент живёт без поля.
-    expect(contract).toMatch(/^ {2}version: 1\.6\.19$/mu);
+    // Версия здесь фиксируется намеренно: тест сверяет, что поле описано в
+    // **той** редакции контракта, которую привёз round45, а не «где-то есть».
+    // 1.7.0 (round48) привёз карту года; `Me.report_access` при этом не менялся.
+    expect(contract).toMatch(/^ {2}version: 1\.7\.0$/mu);
     const meSchema = /report_access:\s+\$ref: '#\/components\/schemas\/ReportAccess'/u;
     expect(contract).toMatch(meSchema);
   });

@@ -180,13 +180,42 @@ export class QuestionsRepository {
     );
   }
 
-  async markFailed(id: string, reason: string): Promise<void> {
+  /**
+   * Провал генерации: статус `failed` и возврат попытки — **одним** запросом.
+   *
+   * Раздельные `markFailed` + `refundQuota` оставляли окно, в котором вопрос
+   * уже `failed`, а попытка ещё списана. Клиент, увидев `failed`, задаёт
+   * следующий вопрос: списание новой попытки и запоздавший возврат предыдущей
+   * накладывались друг на друга, и в ответе `202` приходило `quota.used = 0`
+   * при только что списанной единице (`questions.spec.ts`, поймано в CI на
+   * повторном прогоне).
+   *
+   * CTE, а не `withTransaction`: второй запрос означал бы второй проход
+   * планировщика по тому же состоянию и лишнее удержание соединения из пула
+   * на каждом провале. Один запрос — это и есть атомарность: снаружи видно
+   * либо «списано и идёт», либо «возвращено и `failed`», промежуточного нет.
+   * `EXISTS (SELECT 1 FROM failed)` не даёт вернуть попытку дважды, если
+   * строку уже перевели в `failed` параллельным вызовом.
+   */
+  async failAndRefund(
+    id: string,
+    userId: string,
+    localDate: string,
+    reason: string,
+  ): Promise<void> {
     await this.db.query(
-      `UPDATE questions
-          SET status = 'failed', reason = $2,
-              duration_ms = GREATEST(0, (extract(epoch from now() - created_at) * 1000)::int)
-        WHERE id = $1`,
-      [id, reason],
+      `WITH failed AS (
+         UPDATE questions
+            SET status = 'failed', reason = $2,
+                duration_ms = GREATEST(0, (extract(epoch from now() - created_at) * 1000)::int)
+          WHERE id = $1
+          RETURNING id
+       )
+       UPDATE question_usage
+          SET count = GREATEST(count - 1, 0)
+        WHERE user_id = $3 AND local_date = $4::date
+          AND EXISTS (SELECT 1 FROM failed)`,
+      [id, reason, userId, localDate],
     );
   }
 

@@ -4,6 +4,7 @@ import type {
   AstroChartData,
   AstroDayFacts,
   AstroMoonFacts,
+  AstroSolar,
   CardBuildRequest,
   CardBuildResponse,
   PdfBuildRequest,
@@ -12,6 +13,7 @@ import type {
 } from '../src/modules/astro/astro.client';
 import { engineChartPayload } from './fixtures/chart-payload';
 import { compatFactsPayload } from './fixtures/compat-facts';
+import { solarPayload } from './fixtures/solar-payload';
 
 /**
  * Подмена сайдкара в интеграционных тестах: без Python-процесса и сети.
@@ -29,6 +31,7 @@ export interface FakeAstro {
   health(): Promise<'ok' | 'down'>;
   forecastFacts(date: string, timezone: string, data: AstroChartData): Promise<AstroDayFacts>;
   moonFacts(date: string, timezone: string): Promise<AstroMoonFacts>;
+  solar(data: AstroChartData, year: number): Promise<AstroSolar>;
 }
 
 /** Виды карточек на общем шаблоне сторис (1.6.12). */
@@ -120,6 +123,33 @@ export function makeFakeAstro(
       // Факты посчитаны настоящим движком (`fixtures/compat-facts.ts`):
       // подмена не выдумывает углы, иначе валидаторы проверяли бы воздух.
       return Promise.resolve(options.facts ?? compatFactsPayload);
+    },
+    /**
+     * Соляр: числа из настоящего движка (`fixtures/solar-payload.ts`), но
+     * границы года сдвинуты на запрошенный год. Без этого тест «текущий
+     * солярный год» проходил бы только до 17.05.2027 — то есть был бы
+     * проверкой календаря, а не кода.
+     */
+    solar(data: AstroChartData, year: number): Promise<AstroSolar> {
+      if (options.down === true) {
+        return Promise.reject(new ApiError('INTERNAL', 503, { reason: 'astro_unavailable' }));
+      }
+
+      const base = solarPayload as unknown as AstroSolar;
+      const timeKnown = data.chart.birth?.time_known !== false;
+
+      return Promise.resolve({
+        ...base,
+        solar_year_start: `${year}-05-17T04:12:38.947228Z`,
+        solar_year_end: `${year + 1}-05-17T09:49:39.788021Z`,
+        return_utc: `${year}-05-17T04:12:38.947228Z`,
+        return_local: `${year}-05-17T07:12:38.947228+03:00`,
+        natal_time_known: timeKnown,
+        houses_reliable: timeKnown,
+        chart: timeKnown
+          ? base.chart
+          : { ...base.chart, chart: { ...base.chart.chart, birth: { ...base.chart.chart.birth, time: null, time_known: false } } },
+      });
     },
     transits(): Promise<never> {
       return Promise.reject(new Error('транзиты в этих тестах не используются'));

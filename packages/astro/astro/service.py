@@ -10,6 +10,7 @@
     GET  /health      — живость и версия движка
     POST /chart       — натальная карта (контракт + внутренние числа + хеш входа)
     POST /transits    — транзиты на дату по сохранённой карте
+    POST /solar       — соляр: момент возврата Солнца, год и карта соляра
     POST /wheel       — SVG-колесо (тема dark|light)
     POST /synastry    — факты совместимости двух карт (`compatibility_facts` v1.0)
     POST /forecast/facts — детерминированные факты дня (итерация 30)
@@ -32,6 +33,7 @@ import time
 from datetime import date as date_type
 from datetime import time as time_type
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
@@ -41,6 +43,7 @@ from .constants import DEFAULT_ENGINE_MODE, ENGINE_VERSION
 from .daily import ForecastConfigError, day_facts, moon_facts
 from .engine import EngineConfigError, calcChart, transitsFor
 from .pdf import MAX_PDF_BYTES, PdfBuildError, PdfChapter, PdfSpec, buildPdf
+from .solar import SOLAR_TOLERANCE_DEG, SolarError, aspectsToNatal, solarChart
 from .synastry import compatFacts
 from .types import BirthInput, Chart, GeoPlace
 from .wheel import WHEEL_THEMES, renderWheel
@@ -123,6 +126,23 @@ class MoonFactsIn(BaseModel):
     timezone: str = Field(min_length=1, max_length=64)
 
 
+class SolarIn(BaseModel):
+    """Соляр по **сохранённой** натальной карте.
+
+    Натальной долготы Солнца в запросе нет намеренно: она берётся из карты,
+    которую API уже хранит. Передавать её сюда означало бы разрешить второй
+    источник правды — и однажды соляр посчитался бы не по той карте.
+    """
+
+    data: ChartDataIn
+    #: Год соляра выбирает API: у движка нет часов, и `now()` здесь запрещён.
+    year: int = Field(ge=1900, le=2200)
+    # Поля `engine` здесь нет намеренно: соляр обязан считаться тем же
+    # движком, что и натальная карта (режим берётся из неё). Возможность
+    # передать другой режим означала бы «натальная карта в fallback, соляр в
+    # swisseph» — то есть два разных Солнца в одном продукте.
+
+
 class WheelIn(BaseModel):
     data: ChartDataIn
     theme: str = "dark"
@@ -181,6 +201,11 @@ class CardBuildIn(BaseModel):
     brand_hint: str | None = Field(default=None, min_length=1, max_length=80)
     disclaimer: str | None = Field(default=None, min_length=1, max_length=200)
     prompt: str | None = Field(default=None, min_length=1, max_length=120)
+
+
+def _iso(moment: Any) -> str:
+    """UTC-время в ответе — всегда с `Z`, а не `+00:00`: так его ждёт API."""
+    return moment.isoformat().replace("+00:00", "Z")
 
 
 def _engine_error(error: EngineConfigError) -> HTTPException:
@@ -292,6 +317,54 @@ def moon_facts_route(payload: MoonFactsIn) -> dict[str, Any]:
 
     return facts
 
+
+@app.post("/solar")
+def solar(payload: SolarIn) -> dict[str, Any]:
+    """Соляр: момент возврата Солнца, границы года и карта на этот момент.
+
+    Маршрут не ходит в сеть и ничего не пишет: вход — сохранённая карта,
+    выход — числа. Поэтому его можно звать повторно, и второй вызов обязан
+    дать тот же JSON до микросекунды (`deterministic: true` в ответе).
+    """
+    try:
+        natal = _chart_of(payload.data)
+        result = solarChart(natal, year=payload.year)
+        aspects = aspectsToNatal(result.chart, natal)
+    except SolarError as error:
+        raise HTTPException(status_code=422, detail=f"solar_failed: {error}") from error
+    except (EngineConfigError, KeyError, ValueError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+    place = result.chart.birth.place
+    local = result.return_instant_utc.astimezone(ZoneInfo(place.tz))
+
+    return {
+        "deterministic": True,
+        "solar_year_start": _iso(result.solar_year_start),
+        "solar_year_end": _iso(result.solar_year_end),
+        "return_utc": _iso(result.return_instant_utc),
+        "return_local": local.isoformat(),
+        "natal_sun_longitude": result.natal_sun_longitude,
+        "return_sun_longitude": result.return_sun_longitude,
+        "delta_deg": result.delta_deg,
+        "tolerance_deg": SOLAR_TOLERANCE_DEG,
+        "steps": result.steps,
+        "houses_reliable": result.houses_reliable,
+        "natal_time_known": result.natal_time_known,
+        "engine_version": result.engine_version,
+        "engine_mode": result.chart.engine_mode,
+        "place": {
+            "label": f"{place.name}, {place.country}",
+            "name": place.name,
+            "region": place.region,
+            "country": place.country,
+            "lat": place.lat,
+            "lon": place.lon,
+            "tz": place.tz,
+        },
+        "chart": chart_to_wire(result.chart, engine_mode=result.chart.engine_mode),
+        "aspects_to_natal": list(aspects),
+    }
 
 @app.post("/wheel")
 def wheel(payload: WheelIn) -> dict[str, str]:

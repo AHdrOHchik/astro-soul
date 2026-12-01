@@ -24,6 +24,7 @@ import { EngagementModule } from './modules/engagement/engagement.module';
 import { OpsModule } from './modules/ops/ops.module';
 import { PdfModule } from './modules/pdf/pdf.module';
 import { ReportsModule } from './modules/reports/reports.module';
+import { SolarModule } from './modules/solar/solar.module';
 import { ShareModule } from './modules/share/share.module';
 import { UsersRepository } from './modules/users/users.repository';
 import { PresenceService } from './modules/users/presence.service';
@@ -43,6 +44,7 @@ import { PresenceService } from './modules/users/presence.service';
     OpsModule,
     ReportsModule,
     CompatModule,
+    SolarModule,
     DailyModule,
     PdfModule,
     ShareModule,

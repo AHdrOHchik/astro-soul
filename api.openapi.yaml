@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Astro Soul API
-  version: 1.6.19
+  version: 1.7.0
   description: |
     API мини-приложения «Разбор личности» (Telegram Mini App).
     Контракт — единственный источник правды. Любое поле, которого здесь нет,
@@ -851,6 +851,33 @@ info:
         создаёт счёт (`422 report_already_owned`), то есть заплатить дважды за
         одно право нельзя.
 
+    1.7.0 — «карта года» (round48): соляр и годовой разбор одним заказом.
+    Раньше год нельзя было ни посчитать, ни продать: движок умел только
+    натальную карту и транзиты, а `Report.type` перечислял `solar`, хотя
+    `POST /reports` отвечал на него `report_type_not_implemented`. Теперь это
+    отдельный продукт со своим маршрутом.
+      • добавлены **`POST /solar`** (202) и **`GET /solar/{solar_id}`** и схема
+        **`Solar`**. Отдельные маршруты, а не `POST /reports` с `type: solar`:
+        у года своя форма ответа (границы солярного года, местное время
+        возврата, `houses_reliable`, `caveats`), и добавлять эти поля в
+        `Report` значило бы обещать их разбору;
+      • год выбирает **сервер**: в теле только `chart_id` («карта 2026» —
+        не товар, товар — «идёт солярный год»). Поэтому `SolarRequest` не
+        принимает год и лишние поля;
+      • `POST /reports` с `type: solar` **не изменился** — по-прежнему
+        `422 report_type_not_implemented`: старые сборки не должны получить
+        полугод, наткнувшись на поля, которых в `Report` нет;
+      • новых кодов `Problem.code` нет. Новые машинные причины года:
+        `chart_required`, `chart_not_found` (у года это `422`, а не `404`),
+        `solar_request_invalid`, `solar_not_available` (возврат Солнца ещё не
+        наступил), `solar_already_exists`, `solar_breaker_open`,
+        `solar_not_found`, а также общие с разбором `report_not_paid` и
+        `report_grant_settled`. У `404` от `GET /solar/{solar_id}` впервые
+        есть `details.reason` — без него «нет года» и «нет страницы» были
+        неразличимы;
+      • брейкер года **свой**: серия провалов считается по `reports.kind =
+        'solar'`, поэтому закрытые разборы не мешают продавать год и наоборот.
+
     Аутентификация: каждый запрос из мини-аппа передаёт заголовок
     `X-Telegram-Init-Data` с сырой строкой `Telegram.WebApp.initData`
     (или `Authorization: tma <initData>`).
@@ -871,6 +898,7 @@ tags:
   - name: charts
   - name: reports
   - name: compatibility
+  - name: solar
   - name: engagement
   - name: billing
   - name: internal
@@ -971,8 +999,11 @@ components:
                 Машинная причина, когда одного `code` мало: `signature_mismatch`,
                 `auth_date_too_old`, `empty` (нет заголовка авторизации),
                 `provider_timeout | provider_unavailable | not_configured` (гео),
-                `no_invoice | amount_mismatch | unknown_plan` (платёж).
-                Незнакомое значение клиент игнорирует.
+                `no_invoice | amount_mismatch | unknown_plan` (платёж),
+                `chart_required | chart_not_found | solar_request_invalid |
+                solar_not_available | solar_already_exists | solar_breaker_open
+                | solar_not_found | report_not_paid | report_grant_settled`
+                (карта года, 1.7.0). Незнакомое значение клиент игнорирует.
             quota_code:
               type: string
               description: Квота, в которую упёрлись (`QUOTA_EXCEEDED`)
@@ -2245,6 +2276,139 @@ components:
                   `paragraphs`/`repeats`/`format`/`too_long` — нарушение
                   осталось после нормализации; остальные коды — что именно
                   поправил код (`normalize.ts`).
+
+    SolarRequest:
+      type: object
+      description: |-
+        Тело `POST /solar`. Одного поля достаточно: какой солярный год идёт,
+        решает сервер по своим часам, а не клиент.
+      required: [chart_id]
+      additionalProperties: false
+      properties:
+        chart_id:
+          type: string
+          format: uuid
+          description: |-
+            Карта владельца, по которой считается год. Натальная долгота
+            Солнца — единственный астрономический вход соляра, поэтому без
+            карты года не существует.
+
+    Solar:
+      type: object
+      description: |-
+        Карта года (контракт 1.7.0). Отдельная схема, а не `Report`: у года
+        свои поля (границы солярного года, местное время возврата, оговорка
+        про время рождения), и класть их в разбор значило бы обещать их
+        разбору.
+      required:
+        - solar_id
+        - report_id
+        - chart_id
+        - type
+        - status
+        - progress
+        - solar_year_start
+        - solar_year_end
+        - return_local
+        - place_label
+        - houses_reliable
+        - caveats
+        - sections
+        - warnings
+        - is_paid
+        - created_at
+        - ready_at
+      properties:
+        solar_id:
+          type: string
+          format: uuid
+          description: |-
+            Соляр (`solar_returns.id`) — именно он открывается `GET
+            /solar/{solar_id}`. Не равен `report_id`: заказов на один год
+            могло быть несколько.
+        report_id:
+          type: string
+          format: uuid
+          description: Заказ года (`reports.id`, `kind = 'solar'`)
+        chart_id: { type: string, format: uuid }
+        type: { type: string, enum: [solar] }
+        status:
+          type: string
+          enum: [pending, ready, failed]
+          description: |-
+            `pending` — внутри `queued | planning | writing`; `failed` —
+            провал, в том числе возвращённый (`refunded`). По `failed` текста
+            нет, а право человеку уже вернулось.
+        progress:
+          type: integer
+          minimum: 0
+          maximum: 100
+          description: Доля готовых глав от 5; 100 только при `ready`
+        solar_year_start: { type: string, format: date-time, description: Момент возврата Солнца (UTC) }
+        solar_year_end: { type: string, format: date-time, description: Следующий возврат Солнца (UTC) }
+        return_local:
+          type: [string, 'null']
+          description: |-
+            Тот же момент по поясу места рождения, готовым текстом на ru
+            (например «17 мая 2026 г., 07:12»). Показывать как есть, не
+            парсить и не пересчитывать в поясе устройства: пояс человека и
+            пояс места рождения — разные вещи.
+        place_label:
+          type: [string, 'null']
+          description: Место рождения, по которому считался соляр (`Москва, RU`)
+        houses_reliable:
+          type: boolean
+          description: |-
+            `false` — время рождения неизвестно: дома соляра посчитаны, но
+            опираться на них нельзя, и разделы про работу и отношения написаны
+            без домов. Тогда же в `caveats` лежит готовая оговорка.
+        caveats:
+          type: array
+          description: |-
+            Факты расчёта, которые нельзя терять, — готовыми фразами. Их
+            пишет сервер, а не модель: переписывать их нельзя.
+          items: { type: string }
+        sections:
+          type: array
+          description: |-
+            Пустой, пока `is_paid: false` или `status` не `ready`
+          items:
+            type: object
+            required: [key, title, body_md, order]
+            properties:
+              key:
+                type: string
+                enum: [year_core, year_work, year_relations, year_energy, year_summary]
+              title: { type: string }
+              body_md: { type: string }
+              order: { type: integer }
+        warnings:
+          type: array
+          description: |-
+            Пометки нормализатора и валидаторов, которые не мешают показу.
+            Внутренние коды сюда не попадают.
+          items:
+            type: object
+            required: [section, code]
+            properties:
+              section:
+                type: string
+                enum: [year_core, year_work, year_relations, year_energy, year_summary]
+              code:
+                type: string
+                enum: [trimmed, paragraphs, repeats, format]
+        is_paid:
+          type: boolean
+          description: |-
+            Текст открыт этому читателю (право есть). `false` — пришла только
+            затравка.
+        teaser:
+          type: string
+          description: |-
+            Первые ~400 символов первой главы. Есть только при `is_paid:
+            false`; при открытом тексте поля нет вовсе.
+        created_at: { type: string, format: date-time }
+        ready_at: { type: [string, 'null'], format: date-time }
 
     PdfStatus:
       type: object
@@ -3827,6 +3991,135 @@ paths:
               schema: { $ref: '#/components/schemas/Problem' }
         '409':
           description: '`details.reason = report_not_ready`'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
+  /api/v1/solar:
+    post:
+      tags: [solar]
+      summary: Заказать карту года (соляр) — асинхронно
+      description: |
+        Собирается пять разделов: «Соляр года», «Работа и деньги»,
+        «Отношения», «Энергия и здоровье», «Итог года».
+
+        **Год выбирает сервер, а не клиент.** В теле только `chart_id`: человек
+        покупает «карту года», а не «карту 2026». Идёт солярный год, начавшийся
+        последним: если день рождения в этом году ещё впереди, это год,
+        начавшийся в прошлом. Поэтому повторный заказ через год — не повтор
+        прошлого, а новый продукт.
+
+        **Без натальной карты года нет.** Солнце соляра считается от натальной
+        долготы Солнца, поэтому `chart_id` обязателен и должен быть картой
+        владельца. При неизвестном времени рождения `houses_reliable: false`,
+        а в `caveats` приходит готовая оговорка: дома посчитаны, но опираться
+        на них нельзя, и разделы про работу и отношения пишутся без домов.
+
+        Доступ проверяется здесь и тот же, что у разбора: разовая покупка или
+        активная подписка дают один заказ. Право гасится **только** при
+        `ready` — провал возвращает его сам, без заявки и без джоба. Пока год
+        собирается или уже собран, второй заказ на тот же солярный год —
+        `422 solar_already_exists` с `details.report_id`: открывать надо
+        существующий, а не платить второй раз. Провалившийся год
+        пересобирается бесплатно.
+
+        Идемпотентность: `Idempotency-Key` обязателен (до 64 символов,
+        буквы/цифры/`-_.:`). Повтор с тем же ключом отдаёт тот же заказ даже
+        при израсходованном праве: человек ничего не заказывает заново.
+
+        `POST /reports` с `type: solar` остаётся `422
+        report_type_not_implemented`: у года своя форма ответа (`Solar`), и
+        притворяться разбором он не должен.
+      security: [{ TelegramInitData: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, maxLength: 64 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SolarRequest' }
+      responses:
+        '202':
+          description: 'В очереди, `status: pending`'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Solar' }
+        '402':
+          description: |-
+            Права нет, различимо по `details.reason`:
+              • `report_not_paid` — ни покупки, ни подписки;
+              • `report_grant_settled` — бесплатный разбор уже использован,
+                а карта года — отдельная покупка.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '422':
+          description: |-
+            `VALIDATION_FAILED`, различимо по `details.reason`:
+              • `chart_required` — карта не выбрана
+                (`details.field_errors[0].field = chart_id`);
+              • `chart_not_found` — карты нет или она чужая. Для года это
+                `422`, а не `404`: ошибка заказа лечится выбором карты;
+              • `solar_request_invalid` — `chart_id` не uuid или в теле лишние
+                поля;
+              • `solar_not_available` — возврат Солнца ещё не наступил (человек
+                родился в этом году): года, который идёт, у него нет;
+              • `solar_already_exists` — год на этот солярный год уже заказан;
+                `details.report_id` и `details.status` — что открывать.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503':
+          description: |-
+            Брейкер года закрыт: `UPSTREAM_LLM`, `details.reason =
+            solar_breaker_open`, задержка в `details.retry_after_ms`. Серия
+            провалов у года своя: провалы разборов её не закрывают и наоборот.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
+  /api/v1/solar/{solar_id}:
+    get:
+      tags: [solar]
+      summary: Карта года — прогресс и главы
+      description: |-
+        `solar_id` — соляр (`solar_returns.id`), а не заказ: солярный год на
+        карту один, а заказов на него могло быть несколько (провал и
+        бесплатная пересборка). Отдаётся последний. `report_id` в ответе —
+        заказ, `solar_id` — тот же соляр, что в пути, поэтому ссылку из `POST`
+        можно открывать этой ручкой сколько угодно раз.
+
+        `status: pending` покрывает внутренние стадии `queued | planning |
+        writing`; `failed` — провал (в том числе `refunded`), поэтому по
+        `failed` показывать текст нельзя, а право человеку уже вернулось.
+
+        Пока право не подтверждено (`is_paid: false`), `sections` пустой, а
+        `teaser` — первые ~400 символов первой главы: пейволл показывает
+        затравку, а не весь текст. `warnings` — только закрытые коды
+        (`trimmed`, `paragraphs`, `repeats`, `format`); внутренние пометки
+        наружу не идут. `caveats` — готовые фразы, их показывают как есть.
+      security: [{ TelegramInitData: [] }]
+      parameters:
+        - name: solar_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Solar' }
+        '404':
+          description: '`details.reason = solar_not_found`: года нет или он чужой'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '422':
+          description: '`solar_id` не uuid (`VALIDATION_FAILED`)'
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
