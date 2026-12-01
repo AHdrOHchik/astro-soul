@@ -3,7 +3,7 @@ import type { SubscriptionCancelResult } from '@astro-soul/shared';
 import { ApiError, conflict, invalidFields, internalError } from '../../common/api-error';
 import { CurrentUser } from '../auth/current-user.decorator';
 import type { VerifiedInitData } from '../auth/init-data';
-import { IDEMPOTENCY_KEY, IDEMPOTENCY_KEY_MAX } from '../reports/reports.dto';
+import { IDEMPOTENCY_KEY, IDEMPOTENCY_KEY_MAX, IDEMPOTENCY_KEY_MIN } from '../reports/reports.dto';
 import { BillingService } from './billing.service';
 import type { CancelAutoRenewResult } from './subscription-cancel.service';
 
@@ -12,7 +12,10 @@ const KEY_MESSAGE = 'Повтори отмену — приложение не �
 
 /**
  * Ключ идемпотентности отмены: те же правила, что у `POST /reports`
- * (`IDEMPOTENCY_KEY_MAX`, `IDEMPOTENCY_KEY`), но свой текст ошибки.
+ * (`IDEMPOTENCY_KEY_MIN`, `IDEMPOTENCY_KEY_MAX`, `IDEMPOTENCY_KEY`), но свой
+ * текст ошибки. Минимальная длина (2) проверяется и здесь: иначе `a` был бы
+ * валидным ключом отмены и невалидным ключом заказа — одна ручка на два
+ * правила.
  *
  * Отдельная функция, а не общий `parseIdempotencyKey` из разборов: сообщение
  * «Повтори заказ» на экране отмены читается как сбой оплаты. Сама проверка —
@@ -26,11 +29,11 @@ export function parseCancelKey(value: string | undefined): string {
     throw invalidFields([{ field: 'Idempotency-Key', message: KEY_MESSAGE }]);
   }
 
-  if (key.length > IDEMPOTENCY_KEY_MAX || !IDEMPOTENCY_KEY.test(key)) {
+  if (key.length < IDEMPOTENCY_KEY_MIN || key.length > IDEMPOTENCY_KEY_MAX || !IDEMPOTENCY_KEY.test(key)) {
     throw invalidFields([
       {
         field: 'Idempotency-Key',
-        message: 'Ключ идемпотентности — до 64 символов: буквы, цифры, «-», «_», «.», «:»',
+        message: 'Ключ идемпотентности — от 2 до 64 символов: буквы, цифры, «-», «_», «.», «:»',
       },
     ]);
   }

@@ -71,30 +71,26 @@ jobs:
           test -s "$HOME/.ssh/known_hosts"
           echo "SSH-материалы установлены; host key проверяется строго"
 
-      # Артефакт того же тега берём из успешного release. Маркер RELEASE_TAG
-      # внутри не даёт тихо выложить старую админку с новым API.
-      - name: Статика админки из release
+      # Б-2: артефакт admin-dist и rsync в /var/www/admin больше не используются —
+      # панель выкладывается сервисом admin внутри remote-release.sh (свой шаг
+      # в конце, чтобы падение панели не останавливало мини-апп). Здесь только
+      # ранняя проверка, что release для этого тега реально успешно завершён.
+      - name: Проверка release для тега
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
-          rm -rf artifact && mkdir -p artifact
-
           mapfile -t runs < <(
             gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/release.yml/runs?per_page=50" \
               --jq '.workflow_runs[]
                      | select(.head_sha | startswith("'"$TAG"'"))
                      | [.id, .status, (.conclusion // "")] | @tsv'
           )
-
           if [[ ${#runs[@]} -eq 0 ]]; then
             echo "ОШИБКА: не найден запуск release с коммитом '$TAG'" >&2
             exit 1
           fi
-          echo "Запуски release с коммитом ${TAG}:"
-          printf '  %s\n' "${runs[@]}"
-
           ok_id=""
           for row in "${runs[@]}"; do
             IFS=$'\t' read -r id status conclusion <<< "$row"
@@ -104,38 +100,10 @@ jobs:
             fi
           done
           if [[ -z "$ok_id" ]]; then
-            echo "ОШИБКА: release с тегом '$TAG' не завершился успешно" >&2
+            echo "ОШИБКА: release с тегом '$TAG' не завершился успешно (нужно completed/success). Деплоить нельзя." >&2
             exit 1
           fi
-
-          # Скачиваем во временную папку и ищем маркер рекурсивно:
-          # gh может положить содержимое как в <dir>/<artifact>, так и прямо в <dir>.
-          tmp="$(mktemp -d)"
-          gh run download "$ok_id" -n admin-dist --dir "$tmp"
-
-          tag_file="$(find "$tmp" -type f -name RELEASE_TAG -print -quit)"
-          if [[ -z "$tag_file" ]]; then
-            echo "ОШИБКА: в артефакте run #$ok_id нет RELEASE_TAG. Содержимое:" >&2
-            find "$tmp" -maxdepth 3 | sed 's/^/  /' >&2
-            exit 1
-          fi
-
-          got="$(tr -d '[:space:]' < "$tag_file")"
-          if [[ "$got" != "$TAG" ]]; then
-            echo "ОШИБКА: RELEASE_TAG='$got', ожидался '$TAG'" >&2
-            exit 1
-          fi
-
-          web_root="$(dirname "$tag_file")"
-          if [[ ! -s "$web_root/index.html" ]]; then
-            echo "ОШИБКА: рядом с RELEASE_TAG нет index.html ($web_root)" >&2
-            exit 1
-          fi
-
-          # Нормализуем к artifact/admin-dist — этого ждёт шаг rsync.
-          mkdir -p artifact/admin-dist
-          cp -a "$web_root"/. artifact/admin-dist/
-          echo "admin-dist: release run #$ok_id, тег $TAG"
+          echo "release run #$ok_id для '$TAG' завершён успешно"
 
       # Скрипт версионируется в репозитории и передаётся по stdin. Первая
       # строка потока — токен GHCR: он не светится в аргументах ssh, а
@@ -162,22 +130,9 @@ jobs:
               "IFS= read -r GHCR_TOKEN; export GHCR_TOKEN; bash -s -- '$TAG' '$REPO_OWNER' '$GHCR_USER'" \
               2>&1 | tee remote-deploy.log
 
-      # Пока нет admin.Dockerfile (Б-2): отдельная статика. Когда он появится,
-      # этот шаг заменяется сервисом admin в compose.
-      - name: rsync админки в /var/www/admin
-        env:
-          SSH_HOST: ${{ secrets.SSH_HOST }}
-          SSH_PORT: ${{ secrets.SSH_PORT }}
-          SSH_USER: ${{ secrets.SSH_USER }}
-        run: |
-          set -euo pipefail
-          SSH_OPTS=(-i "$HOME/.ssh/id_ed25519" -p "$SSH_PORT" -o BatchMode=yes \
-            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOME/.ssh/known_hosts")
-          ssh "${SSH_OPTS[@]}" "$SSH_USER@$SSH_HOST" 'install -d -m 0755 /var/www/admin'
-          RSYNC_SSH="ssh -i $HOME/.ssh/id_ed25519 -p $SSH_PORT -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts"
-          rsync -az --delete --exclude=RELEASE_TAG --exclude=BOOTSTRAP \
-            -e "$RSYNC_SSH" artifact/admin-dist/ "$SSH_USER@$SSH_HOST:/var/www/admin/"
-          echo "Админка обновлена: /var/www/admin"
+      # Б-2: rsync статики в /var/www/admin удалён. Админка — сервис compose
+      # (см. шаг admin внутри remote-release.sh); «перезаписать панель
+      # артефактом без бота» больше невозможно по построению.
 
       - name: Итог deploy
         if: always()

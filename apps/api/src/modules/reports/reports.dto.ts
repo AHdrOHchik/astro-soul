@@ -19,6 +19,17 @@ export const reportRequestSchema = z.object({
 export type ReportRequestBody = z.infer<typeof reportRequestSchema>;
 
 export const IDEMPOTENCY_KEY_MAX = 64;
+/**
+ * Минимальная длина ключа — 2 (итерация 50).
+ *
+ * Одного символа хватает, чтобы ключ был валидным по регулярке, но не хватает,
+ * чтобы он был ключом: клиенты генерируют UUID или `order-<timestamp>`, а
+ * `a`/`b` — это либо обрезка заголовка прокси, либо самодельный счётчик,
+ * который повторится у двух разных заказов и превратит второй в «повтор
+ * первого». Такой ключ отвергаем как ошибку входа (`422`), а не принимаем
+ * молча: «повтор» вместо нового заказа — худший из возможных ответов.
+ */
+export const IDEMPOTENCY_KEY_MIN = 2;
 export const IDEMPOTENCY_KEY = /^[\w.:-]+$/u;
 
 const FIELD_MESSAGE: Readonly<Record<string, string>> = {
@@ -78,23 +89,47 @@ export function parseReportRequest(body: unknown): ReportRequestBody {
   return parsed.data;
 }
 
-/** Ключ идемпотентности: обязателен, до 64 символов, без пробелов. */
-export function parseIdempotencyKey(value: string | undefined): string {
+/**
+ * Ключ идемпотентности: обязателен, 2–64 символа, без пробелов.
+ *
+ * `reason` — машинная причина для `details.reason`. Нужна там, где маршрут
+ * обещает клиенту свой код отказа (`POST /solar` → `solar_request_invalid`,
+ * итерация 50). У разбора и совместимости причины нет: их контракт обещает
+ * только `code = VALIDATION_FAILED` и `field_errors`, и добавлять туда поле
+ * значило бы менять чужое обещание мимоходом.
+ *
+ * Отсутствие заголовка, пустая строка и строка из пробелов — один и тот же
+ * случай: ключа нет. Все три дают `422`, а не `500`: `?`/`undefined` и
+ * `''` приходят от старых сборок клиента, и падать на них нельзя.
+ */
+export function parseIdempotencyKey(
+  value: string | undefined,
+  options: { readonly reason?: string } = {},
+): string {
   const key = value?.trim() ?? '';
 
   if (key === '') {
-    throw invalidFields([
-      { field: 'Idempotency-Key', message: FIELD_MESSAGE['Idempotency-Key'] ?? 'Повтори заказ' },
-    ]);
+    throw invalidFields(
+      [
+        {
+          field: 'Idempotency-Key',
+          message: FIELD_MESSAGE['Idempotency-Key'] ?? 'Повтори заказ',
+        },
+      ],
+      options.reason === undefined ? {} : { reason: options.reason },
+    );
   }
 
-  if (key.length > IDEMPOTENCY_KEY_MAX || !IDEMPOTENCY_KEY.test(key)) {
-    throw invalidFields([
-      {
-        field: 'Idempotency-Key',
-        message: 'Ключ идемпотентности — до 64 символов: буквы, цифры, «-», «_», «.», «:»',
-      },
-    ]);
+  if (key.length < IDEMPOTENCY_KEY_MIN || key.length > IDEMPOTENCY_KEY_MAX || !IDEMPOTENCY_KEY.test(key)) {
+    throw invalidFields(
+      [
+        {
+          field: 'Idempotency-Key',
+          message: 'Ключ идемпотентности — от 2 до 64 символов: буквы, цифры, «-», «_», «.», «:»',
+        },
+      ],
+      options.reason === undefined ? {} : { reason: options.reason },
+    );
   }
 
   return key;

@@ -35,11 +35,16 @@ COPY apps/admin ./apps/admin
 
 # Build-time: панель — SPA, переменные Vite попадают в бандл только при сборке.
 ARG VITE_API_BASE_URL=""
+# Б-2а: имя бота для виджета входа (у панели своё имя переменной, не
+# VITE_BOT_USERNAME как у мини-аппа). Пустое значение = виджет входа не
+# отрисуется; сборку с пустым ботом блокирует release.yml.
+ARG VITE_TG_BOT_USERNAME=""
 
 # `build` включает `check-no-mock.mjs`: в артефакте не должно быть мокера.
 # Здесь тот же страж, что и в CI, — образ нельзя собрать «в обход» него.
 RUN pnpm --filter @astro-soul/shared build \
  && VITE_API_BASE_URL="${VITE_API_BASE_URL}" \
+    VITE_TG_BOT_USERNAME="${VITE_TG_BOT_USERNAME}" \
     pnpm --filter @astro-soul/admin build \
  && test -s apps/admin/dist/index.html
 

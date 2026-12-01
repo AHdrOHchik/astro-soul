@@ -40,30 +40,60 @@ CI собирает образы и выкладывает их; этот фай
 | `VITE_SUPPORT_CONTACT` | `vars` → `build.args` web | **build-time** | кнопка поддержки останется прежней |
 | `VITE_SUBSCRIPTIONS` | `vars` → `build.args` web | **build-time** | витрина подписок не изменится |
 | `VITE_NOTIFICATIONS_UI` | `vars` → `build.args` web | **build-time** (Б-1) | экран согласия не появится сам: нужна пересборка web |
+| `VITE_TG_BOT_USERNAME` | `vars` → `build.args` admin | **build-time** (Б-2а) | виджет входа панели останется прежним; пустое значение = release падает |
+| `TELEGRAM_BOT_TOKEN` | `.env`/file env на сервере | runtime (API) | работает после `docker compose up -d api` |
+| `TELEGRAM_WEBHOOK_SECRET` | `.env`/file env на сервере | runtime (API + nginx `map`) | вебхук сменился; см. правило маскирования в `docs/DOCKER.md` §10 |
+| `TELEGRAM_WEBHOOK_AUTO` | `.env`/file env на сервере | runtime (API) | `0` в проде: секрет вебхука задаёт host-edge, а не код |
+| `MINI_APP_URL` | `.env`/file env на сервере | runtime (API) | работает после рестарта API; база URL вебхука |
+| `DATABASE_URL` | `/etc/astro-soul/telegram.env` | runtime (API, compose) | база внутри контейнеров (`postgres:5432`) |
+| `DOCKER_DATABASE_URL` | `deploy/host-edge.yml` на сервере | runtime (migrate-сервис) | та же база с host-именем `localhost`; без неё миграции не находят базу |
+| `INTERNAL_JOB_SECRET` | `.env`/file env на сервере | runtime (API) | крон перестанет проходить авторизацию |
+| `BACKUP_S3_URL`, `BACKUP_REMOTE` | `.env`/file env на сервере | runtime (скрипт) | без одного из двух дамп упадёт (Б-3) |
+| `BACKUP_DIR`, `BACKUP_STATE_FILE` | `.env`/file env на сервере | runtime (скрипт) | маркер пишется после дампа |
+| `BACKUP_DUMP_MODE` | `.env`/cron на сервере | runtime (скрипт) | работает со следующего запуска cron (Б-3); в проде `exec` |
+| `GIGACHAT_API_KEY`, `GIGACHAT_AUTH_KEY`, `GIGACHAT_SCOPE`, `GIGACHAT_*_URL` | `.env`/file env на сервере | runtime (API) | платные отчёты не расшифруются |
 | `PUSH_ENABLED` | `.env` на сервере | runtime (API) | **работает** после `docker compose up -d api` |
-| `BACKUP_DUMP_MODE` | `.env`/cron на сервере | runtime (скрипт) | работает со следующего запуска cron (Б-3) |
 | `ADMIN_HTTP_PORT` | `.env` на сервере | runtime (compose) | работает после `docker compose --profile admin up -d admin` |
+| `VITE_ADMIN_MOCK`, `VITE_API_MOCK` | build | **build-time** | в прод не нужны: сборка с ними падает |
+
+Отдельно:
+
+- **`PAYMENTS_TEST_PLANS` намеренно отсутствует** и в `.env.example`, и в
+  переменных сервера: тестовые планы платежей не должны попасть в прод ни с
+  каким значением (ни `0`, ни `1`). Задаётся только вручную для локальных прогонов.
+- **`PSEUDONYM_PEPPER` и `FILE_SIGNING_SECRET` менять нельзя** ни при каком
+  инциденте: данные и ссылки, подписанные старыми значениями, станут
+  нечитаемыми. Ротация `TELEGRAM_WEBHOOK_SECRET` — только после переключения
+  бота на новый секрет (см. §10 `docs/DOCKER.md`).
 
 Порядок для пары `PUSH_ENABLED`+`VITE_NOTIFICATIONS_UI` описан в
 `.env.example` и `docs/PUSH.md`: сначала API (иначе пуши приходят, а отказаться
 негде), потом пересборка web.
 
-## Админка: что осталось за деплоем
+## Админка: деплой сервисом compose (Б-2)
 
 Образ публикуется релизом (`ghcr.io/<owner>/astro-soul-admin:<tag>`), сервис
-`admin` есть в `docker-compose.yml`/`docker-compose.prod.yml`, но `remote-release.sh`
-тянет и поднимает только `api web` (и `migrate`); отсутствующий образ `admin`
-он пропускает с пометкой в логе, а не требует его. Это **осознанно**: релиз
-мини-аппа не должен зависеть от панели, а панель сейчас выкладывается отдельно.
+`admin` живёт в `docker-compose.yml`/`docker-compose.prod.yml` (профиль
+`admin`, порт только на `127.0.0.1:8090`). Deploy выкладывает панель
+**сервисом compose** отдельным последним шагом: сначала мини-апп (миграции,
+`up`, health), и только потом `docker compose --profile admin up -d admin`.
+Падение панели не останавливает и не откатывает мини-апп, но и молча её
+пропустить нельзя.
 
-Чтобы перевести панель на общий путь (задача деплоя, не репозитория):
+Переходный период: rsync-статика в `/var/www/admin` **удалена** (артефакт
+`admin-dist` остаётся в release только для ручных проверок). Если в
+`deploy/host-edge.yml` ещё нет блока `admin`, деплой завершится ошибкой
+«админка НЕ обновлена» с инструкцией — мини-апп к этому моменту уже выложен.
+Чтобы включить панель в деплой:
 
 1. в `deploy/host-edge.yml` (живёт только на сервере) добавить сервису `admin`
-   `image: ghcr.io/<owner>/astro-soul-admin:<tag>` — как это сделано для `api`;
-2. в `remote-release.sh` добавить `admin` в `pull` и `up -d --profile admin`
-   отдельным шагом, чтобы падение панели не останавливало релиз мини-аппа;
-3. наружу не открывать `8090`: только через nginx с TLS и авторизацией;
-4. проверить: `curl -fsSI http://127.0.0.1:8090/` отдаёт `X-Frame-Options: DENY`.
+   `image: ghcr.io/<owner в нижнем регистре>/astro-soul-admin:${RELEASE_TAG}` —
+   как это сделано для `api`;
+2. наружу не открывать `8090`: только через nginx с TLS и авторизацией;
+3. проверить: `curl -fsSI http://127.0.0.1:8090/` отдаёт `X-Frame-Options: DENY`.
+
+Сборка панели требует `vars.VITE_TG_BOT_USERNAME` (Б-2а): без имени бота
+виджет входа не отрисуется, и release отказывается собирать панель молча.
 
 ## Что НЕ живёт в GitHub
 
@@ -78,9 +108,10 @@ CI собирает образы и выкладывает их; этот фай
 
 1. **Bootstrap вручную по runbook владельца:** VPS, пользователь `deploy`,
    Docker + compose v2, `curl`, `rsync`; `/srv/astro-soul` с клоном репозитория;
-   `.env` с правами `600`; образ `astro-soul/astro:local` — доставь его по
-   разделу «Доставка образа astro (bootstrap)» ниже (CI его не собирает и
-   в GHCR не публикует); reverse-proxy для
+   `.env` с правами `600`; образ astro — либо `ghcr.io/<owner>/astro-soul-astro:<тег>`
+   в `host-edge.yml` (Б-9а: release публикует его в GHCR), либо локальный
+   `astro-soul/astro:local` по разделу «Доставка образа astro» ниже;
+   reverse-proxy для
    `tg-astrosoul.ru` и `admin.tg-astrosoul.ru`. На `admin.*` проксирует
    `/api/` на API **без обрезки префикса** (`proxy_pass http://api:8080;`,
    без завершающего `/`).
@@ -99,6 +130,10 @@ CI собирает образы и выкладывает их; этот фай
        image: ghcr.io/<owner в нижнем регистре>/astro-soul-web:${RELEASE_TAG}
        ports:
          - '127.0.0.1:8081:8080'
+     astro:  # Б-9а: сайдкар публикует release (см. «Доставка образа astro»)
+       image: ghcr.io/<owner в нижнем регистре>/astro-soul-astro:${RELEASE_TAG}
+     admin:  # Б-2: панель выкладывается отдельным шагом в конце деплоя
+       image: ghcr.io/<owner в нижнем регистре>/astro-soul-admin:${RELEASE_TAG}
    ```
    Имена GHCR — только в нижнем регистре: логин `AHdrOHchik` в имени образа
    пишется `ahdrohchik`. Release публикует образы под нижним регистром
@@ -113,7 +148,8 @@ CI собирает образы и выкладывает их; этот фай
    С порта `127.0.0.1:8081` должен отвечать health-контракт (`status` и `db`)
    по `/api/v1/health`. В шаблоне выше это web-прокси; допустима и схема, где
    на 8081 выведен сам api (web — на 8080): контракт от этого не меняется.
-4. Подготовь `/var/www/admin` (владелец `deploy`) — туда rsync'ится статика.
+4. Админка больше не rsync'ится: `/var/www/admin` не нужен (Б-2, см. раздел
+   «Админка: деплой сервисом compose»).
 5. `make release TAG=<tag> BOOTSTRAP=1` → approve в environment → проверь в
    summary тег и отпечатки образов; артефакт `admin-dist` обязан пройти страж
    мока.
@@ -124,17 +160,21 @@ CI собирает образы и выкладывает их; этот фай
    изменение без `X-Admin-CSRF` → `403`; лог миграций
    `/srv/astro-soul/var/log/deploy/migrate-<tag>-*.log`.
 
-## Доставка образа astro (bootstrap)
+## Доставка образа astro (Б-9а: GHCR по умолчанию, bootstrap — запасной путь)
 
-`astro` — единственный образ, который deploy не качает из registry: его нет
-в GHCR (и в Docker Hub тоже), он готовится один раз на bootstrap. Deploy
-проверяет его наличие до скачивания остального и останавливается с ошибкой
-«образ astro-soul/astro:… не найден на сервере», если образа нет.
+С Б-9а `release.yml` собирает `docker/astro.Dockerfile` и публикует
+`ghcr.io/<owner>/astro-soul-astro:<тег>` тем же тегом, что api/web. Достаточно
+блока `astro: image: ghcr.io/<owner>/astro-soul-astro:${RELEASE_TAG}` в
+`deploy/host-edge.yml` — deploy сам скачает образ с повторами, ручных шагов нет.
 
-Тег: базовый compose ждёт `astro-soul/astro:local` (`IMAGE_TAG:-local`).
-Если образ называется иначе — пропиши `IMAGE_TAG=<тег>` в `/srv/astro-soul/.env`.
+Bootstrap-путь остаётся запасным (старые теги, нет доступа к GHCR): deploy
+принимает и локальный `astro-soul/astro:local` (`IMAGE_TAG:-local` в базовом
+compose; своё имя — через `IMAGE_TAG` в `/srv/astro-soul/.env`). Проверка
+наличия идёт до скачивания остального; если нет ни GHCR-тега, ни локального
+образа, deploy останавливается с ошибкой «образ astro-soul/astro:… не найден
+на сервере».
 
-Три способа доставить:
+Три способа доставить вручную:
 
 1. Образ уже есть, но с другим тегом:
    ```sh
@@ -162,6 +202,10 @@ CI собирает образы и выкладывает их; этот фай
 После этого повтори deploy с тем же тегом — новый release не нужен.
 
 ## Откат вручную
+
+> Важно: откат образов **не откатывает миграции** — схема остаётся новой.
+> Миграции обязаны быть обратно совместимыми (правила: `docs/DOCKER.md` §7,
+> «Что можно и что нельзя в миграциях»).
 
 Предпочтительно: `make deploy TAG=<previous-tag>` — тот же путь с health и
 автоматическим откатом. Если CI недоступен или его откат не сработал:
@@ -209,11 +253,12 @@ curl -fsS http://127.0.0.1:8081/api/v1/health   # проверить тело: s
 
 ## Известные зазоры
 
-- **Б-5 (Postgres tuning):** `shared_buffers`, `work_mem`, `max_connections`
-  остаются дефолтными. Это настройка сервера (память конкретной VPS), в
-  репозитории её менять нельзя — иначе значение «на глаз» уедет на все стенды.
-  Задача деплоя: после замера `pg_stat_statements` выставить параметры и
-  записать их в `/etc/astro-soul/postgres.env`, который читает compose.
+- **Б-5 (Postgres tuning):** параметры `shared_buffers=256MB`, `work_mem=8MB`,
+  `effective_cache_size=768MB`, `max_connections=60` заданы в
+  `docker-compose.prod.yml` (едут с репозиторием и переживают переезд сервера;
+  в `host-edge.yml` их не держим — файл host-specific и теряется). Значения
+  рассчитаны на VPS с лимитом памяти 512M; при замене сервера — пересмотреть
+  по замерам `pg_stat_statements` и поменять здесь же.
 - **Б-8 (`X-Forwarded-For`):** в репозитории `proxy_set_header
   X-Forwarded-For $remote_addr` (перезапись, а не дописывание). Если перед
   контейнером появится ещё один прокси (CDN/балансировщик), доверенных
@@ -221,6 +266,7 @@ curl -fsS http://127.0.0.1:8081/api/v1/health   # проверить тело: s
   сервера, а не кода. Пока правило одно: клиентский IP берётся из последнего
   хопа, подделанный заголовок не проходит.
 - `deploy/host-edge.yml` живёт только на сервере (host-specific), в репозитории
-  его нет. Deploy сам скачивает недостающие образы `api`/`web` (и `postgres`/
-  `redis`) с повторами; `astro` остаётся локальным с bootstrap, `admin` —
-  в профиле и деплоем не требуется.
+  его нет. Deploy сам скачивает недостающие образы `api`/`web`/`astro`/`admin`
+  (и `postgres`/`redis`) с повторами; `astro` совместим и с локальным
+  `astro-soul/astro:local` из bootstrap (Б-9а), `admin` выкладывается
+  отдельным шагом в конце (Б-2).
