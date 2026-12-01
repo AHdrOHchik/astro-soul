@@ -17,8 +17,11 @@ services:
       # Стабильная сортировка для UUID/JSONB не нужна, но фиксируем локаль для одинаковых ORDER BY.
       LANG: C.UTF-8
       TZ: UTC
+    # Б-0: только loopback. Открытая из интернета база уже была инцидентом
+    # (её удалили); в проде порт снимается целиком — см. `ports: !reset []`
+    # в docker-compose.prod.yml. Страж: scripts/deploy/check-no-public-ports.sh.
     ports:
-      - '${POSTGRES_PORT:-5432}:5432'
+      - '127.0.0.1:${POSTGRES_PORT:-5432}:5432'
     command:
       - postgres
       - '-c'
@@ -42,8 +45,9 @@ services:
     environment:
       TZ: UTC
     command: ['redis-server', '--appendonly', 'no', '--save', '']
+    # Б-0: только loopback — см. комментарий у postgres.
     ports:
-      - '${REDIS_PORT:-6379}:6379'
+      - '127.0.0.1:${REDIS_PORT:-6379}:6379'
     healthcheck:
       test: ['CMD', 'redis-cli', 'ping']
       interval: 5s

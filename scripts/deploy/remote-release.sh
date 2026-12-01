@@ -126,6 +126,15 @@ migrate_image_line="$(grep -A8 -E '^[[:space:]]+migrate:[[:space:]]*$' deploy/ho
 [[ -n "$migrate_image_line" ]] || \
   die "deploy/host-edge.yml должен переопределить image сервиса migrate на GHCR api-образ"
 
+# Б-0 (инцидент с открытой из интернета базой): до каких-либо действий с
+# контейнерами проверяем, что итоговый конфиг не публикует postgres/redis
+# наружу. Страж версионируется в репозитории; его отсутствие — тоже стоп.
+if [[ ! -f scripts/deploy/check-no-public-ports.sh ]]; then
+  die "нет scripts/deploy/check-no-public-ports.sh — тег '$TAG' без стража портов Б-0; деплой заблокирован, нужен более новый тег"
+fi
+"${COMPOSE[@]}" config | bash scripts/deploy/check-no-public-ports.sh || \
+  die "check-no-public-ports: postgres/redis публикуются наружу — деплой остановлен до миграций и up"
+
 # --password-stdin: токен не попадает ни в аргументы процесса, ни в логи.
 printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin >/dev/null
 echo "GHCR: логин выполнен ($GHCR_USER)"

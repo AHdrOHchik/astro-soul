@@ -76,6 +76,15 @@ jobs:
       - name: docker compose config
         run: docker compose config -q
 
+      # Б-0 (инцидент: база была открыта из интернета и удалена): итоговый
+      # прод-конфиг не должен публиковать порты postgres/redis наружу.
+      # Страж обязан ломать сборку, а не быть рекомендацией.
+      - name: Страж портов Б-0 (postgres/redis)
+        run: |
+          set -euo pipefail
+          docker compose -f docker-compose.yml -f docker-compose.prod.yml config \
+            | scripts/deploy/check-no-public-ports.sh
+
       - name: Миграции и планы
         run: |
           pnpm db:migrate
