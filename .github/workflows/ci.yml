@@ -85,6 +85,10 @@ jobs:
           docker compose -f docker-compose.yml -f docker-compose.prod.yml config \
             | scripts/deploy/check-no-public-ports.sh
 
+      # Б-6: таблица джобов в infra/cron.md обязана совпадать с JOB_NAMES.
+      - name: Страж cron-документации Б-6
+        run: scripts/deploy/check-cron-docs.sh
+
       - name: Миграции и планы
         run: |
           pnpm db:migrate
