@@ -103,6 +103,14 @@ describe('SolarEntry: the way into the year', () => {
     expect(onBuild).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps a machine wording off the card, and shows the day of the moment instead', () => {
+    // A server that ever sends an ISO moment in `return_local` must not put it on the card: it is not a date.
+    setup({ solar: { ...memoryOf(solarReady), localStart: '2026-05-17T04:12:00Z' } });
+
+    expect(screen.queryByText(/\d{4}-\d{2}-\d{2}T/u)).not.toBeInTheDocument();
+    expect(screen.getByText('17 мая 2026 г.')).toBeInTheDocument();
+  });
+
   it('is the same year the screen named, whatever the id of it is', () => {
     setup({ solar: { solarId: SOLAR_ID, status: 'ready', progress: 100, localStart: null, yearStart: '2026-05-17T04:12:00Z' } });
 

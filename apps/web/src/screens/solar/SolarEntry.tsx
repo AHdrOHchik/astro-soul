@@ -4,6 +4,7 @@ import type { Me, SolarStatus } from '../../api';
 import { formatDate } from '../../i18n/format';
 import { ru } from '../../i18n/ru';
 import { reportOpenFor, useReportAccess } from '../../lib/reportAccess';
+import { readableLocalWording } from './yearBorders';
 import styles from './SolarEntry.module.css';
 
 const copy = ru.solar;
@@ -31,8 +32,12 @@ export interface SolarEntryProps {
   onBuildChart?: () => void;
 }
 
-/** The calendar date of a year border without a time zone shift: the day the server named, not the device's. */
-const dateOf = (memory: SolarMemory): string => memory.localStart ?? formatDate(memory.yearStart.slice(0, 10));
+/**
+ * The calendar date of a year border: the server's own wording when it is a wording for people, and the day
+ * of the UTC moment otherwise — never a machine string on the card (round 49), and never the device's clock.
+ */
+const dateOf = (memory: SolarMemory): string =>
+  readableLocalWording(memory.localStart) ?? formatDate(memory.yearStart.slice(0, 10));
 
 /**
  * The one way into the map of the year: a card in the cabinet, beside compatibility.

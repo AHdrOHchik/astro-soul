@@ -990,12 +990,20 @@ function Screens({
         // The year is counted from the chart the server names for this user, and the right to it is read
         // from `Me.report_access` by the screen itself: nothing about access is decided here.
         const solarChartId = me.chart_id ?? null;
+        // The borders of the year are read in the clock of the birth place — the place the year is counted
+        // for. Its zone comes from the chart the server gave us, not from the device: the same year must
+        // read the same to everyone. No chart loaded yet — the screen shows the end as a date, without a time.
+        const solarChart = [shownCharts.current, shownCharts.built?.result ?? null].find(
+          (chart) => chart?.chart.chart_id === solarChartId,
+        ) ?? null;
+        const birthTimeZone = solarChart?.chart.birth.place?.tz ?? null;
         return (
           <SolarScreen
             api={api}
             keys={keys}
             me={me}
             chartId={solarChartId}
+            birthTimeZone={birthTimeZone}
             solarId={solarEntry.solarId}
             orderAtOnce={solarEntry.orderAtOnce}
             track={track}
