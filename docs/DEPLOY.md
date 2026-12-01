@@ -40,30 +40,60 @@ CI собирает образы и выкладывает их; этот фай
 | `VITE_SUPPORT_CONTACT` | `vars` → `build.args` web | **build-time** | кнопка поддержки останется прежней |
 | `VITE_SUBSCRIPTIONS` | `vars` → `build.args` web | **build-time** | витрина подписок не изменится |
 | `VITE_NOTIFICATIONS_UI` | `vars` → `build.args` web | **build-time** (Б-1) | экран согласия не появится сам: нужна пересборка web |
+| `VITE_TG_BOT_USERNAME` | `vars` → `build.args` admin | **build-time** (Б-2а) | виджет входа панели останется прежним; пустое значение = release падает |
+| `TELEGRAM_BOT_TOKEN` | `.env`/file env на сервере | runtime (API) | работает после `docker compose up -d api` |
+| `TELEGRAM_WEBHOOK_SECRET` | `.env`/file env на сервере | runtime (API + nginx `map`) | вебхук сменился; см. правило маскирования в `docs/DOCKER.md` §10 |
+| `TELEGRAM_WEBHOOK_AUTO` | `.env`/file env на сервере | runtime (API) | `0` в проде: секрет вебхука задаёт host-edge, а не код |
+| `MINI_APP_URL` | `.env`/file env на сервере | runtime (API) | работает после рестарта API; база URL вебхука |
+| `DATABASE_URL` | `/etc/astro-soul/telegram.env` | runtime (API, compose) | база внутри контейнеров (`postgres:5432`) |
+| `DOCKER_DATABASE_URL` | `deploy/host-edge.yml` на сервере | runtime (migrate-сервис) | та же база с host-именем `localhost`; без неё миграции не находят базу |
+| `INTERNAL_JOB_SECRET` | `.env`/file env на сервере | runtime (API) | крон перестанет проходить авторизацию |
+| `BACKUP_S3_URL`, `BACKUP_REMOTE` | `.env`/file env на сервере | runtime (скрипт) | без одного из двух дамп упадёт (Б-3) |
+| `BACKUP_DIR`, `BACKUP_STATE_FILE` | `.env`/file env на сервере | runtime (скрипт) | маркер пишется после дампа |
+| `BACKUP_DUMP_MODE` | `.env`/cron на сервере | runtime (скрипт) | работает со следующего запуска cron (Б-3); в проде `exec` |
+| `GIGACHAT_API_KEY`, `GIGACHAT_AUTH_KEY`, `GIGACHAT_SCOPE`, `GIGACHAT_*_URL` | `.env`/file env на сервере | runtime (API) | платные отчёты не расшифруются |
 | `PUSH_ENABLED` | `.env` на сервере | runtime (API) | **работает** после `docker compose up -d api` |
-| `BACKUP_DUMP_MODE` | `.env`/cron на сервере | runtime (скрипт) | работает со следующего запуска cron (Б-3) |
 | `ADMIN_HTTP_PORT` | `.env` на сервере | runtime (compose) | работает после `docker compose --profile admin up -d admin` |
+| `VITE_ADMIN_MOCK`, `VITE_API_MOCK` | build | **build-time** | в прод не нужны: сборка с ними падает |
+
+Отдельно:
+
+- **`PAYMENTS_TEST_PLANS` намеренно отсутствует** и в `.env.example`, и в
+  переменных сервера: тестовые планы платежей не должны попасть в прод ни с
+  каким значением (ни `0`, ни `1`). Задаётся только вручную для локальных прогонов.
+- **`PSEUDONYM_PEPPER` и `FILE_SIGNING_SECRET` менять нельзя** ни при каком
+  инциденте: данные и ссылки, подписанные старыми значениями, станут
+  нечитаемыми. Ротация `TELEGRAM_WEBHOOK_SECRET` — только после переключения
+  бота на новый секрет (см. §10 `docs/DOCKER.md`).
 
 Порядок для пары `PUSH_ENABLED`+`VITE_NOTIFICATIONS_UI` описан в
 `.env.example` и `docs/PUSH.md`: сначала API (иначе пуши приходят, а отказаться
 негде), потом пересборка web.
 
-## Админка: что осталось за деплоем
+## Админка: деплой сервисом compose (Б-2)
 
 Образ публикуется релизом (`ghcr.io/<owner>/astro-soul-admin:<tag>`), сервис
-`admin` есть в `docker-compose.yml`/`docker-compose.prod.yml`, но `remote-release.sh`
-тянет и поднимает только `api web` (и `migrate`); отсутствующий образ `admin`
-он пропускает с пометкой в логе, а не требует его. Это **осознанно**: релиз
-мини-аппа не должен зависеть от панели, а панель сейчас выкладывается отдельно.
+`admin` живёт в `docker-compose.yml`/`docker-compose.prod.yml` (профиль
+`admin`, порт только на `127.0.0.1:8090`). Deploy выкладывает панель
+**сервисом compose** отдельным последним шагом: сначала мини-апп (миграции,
+`up`, health), и только потом `docker compose --profile admin up -d admin`.
+Падение панели не останавливает и не откатывает мини-апп, но и молча её
+пропустить нельзя.
 
-Чтобы перевести панель на общий путь (задача деплоя, не репозитория):
+Переходный период: rsync-статика в `/var/www/admin` **удалена** (артефакт
+`admin-dist` остаётся в release только для ручных проверок). Если в
+`deploy/host-edge.yml` ещё нет блока `admin`, деплой завершится ошибкой
+«админка НЕ обновлена» с инструкцией — мини-апп к этому моменту уже выложен.
+Чтобы включить панель в деплой:
 
 1. в `deploy/host-edge.yml` (живёт только на сервере) добавить сервису `admin`
-   `image: ghcr.io/<owner>/astro-soul-admin:<tag>` — как это сделано для `api`;
-2. в `remote-release.sh` добавить `admin` в `pull` и `up -d --profile admin`
-   отдельным шагом, чтобы падение панели не останавливало релиз мини-аппа;
-3. наружу не открывать `8090`: только через nginx с TLS и авторизацией;
-4. проверить: `curl -fsSI http://127.0.0.1:8090/` отдаёт `X-Frame-Options: DENY`.
+   `image: ghcr.io/<owner в нижнем регистре>/astro-soul-admin:${RELEASE_TAG}` —
+   как это сделано для `api`;
+2. наружу не открывать `8090`: только через nginx с TLS и авторизацией;
+3. проверить: `curl -fsSI http://127.0.0.1:8090/` отдаёт `X-Frame-Options: DENY`.
+
+Сборка панели требует `vars.VITE_TG_BOT_USERNAME` (Б-2а): без имени бота
+виджет входа не отрисуется, и release отказывается собирать панель молча.
 
 ## Что НЕ живёт в GitHub
 

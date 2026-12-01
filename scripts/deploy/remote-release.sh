@@ -126,6 +126,16 @@ migrate_image_line="$(grep -A8 -E '^[[:space:]]+migrate:[[:space:]]*$' deploy/ho
 [[ -n "$migrate_image_line" ]] || \
   die "deploy/host-edge.yml должен переопределить image сервиса migrate на GHCR api-образ"
 
+# Б-2: админка выкладывается сервисом compose (профиль admin), а не rsync.
+# Настройку проверяем сразу, но стоп — только в конце деплоя: мини-апп не
+# должен зависеть от панели (переходный период, см. docs/DEPLOY.md).
+admin_ref="ghcr.io/${owner_lc}/astro-soul-admin:${TAG}"
+admin_configured=0
+grep -Fxq "$admin_ref" <<< "$compose_images_lc" && admin_configured=1
+if [[ "$admin_configured" -ne 1 ]]; then
+  echo "ВНИМАНИЕ: в compose нет образа $admin_ref для сервиса admin — панель не будет обновлена, шаг в конце деплоя упадёт с инструкцией" >&2
+fi
+
 # Б-0 (инцидент с открытой из интернета базой): до каких-либо действий с
 # контейнерами проверяем, что итоговый конфиг не публикует postgres/redis
 # наружу. Страж версионируется в репозитории; его отсутствие — тоже стоп.
@@ -189,10 +199,11 @@ for img in "${compose_images[@]}"; do
     astro-soul/astro|astro-soul/astro:*)
       continue  # уже проверено выше
       ;;
-    astro-soul/admin|astro-soul/admin:*|astro-soul-admin|astro-soul-admin:*)
-      # Админка живёт в профиле admin: up без --profile её не поднимает, а
-      # деплой её сознательно не тянет (см. «Админка» в docs/DEPLOY.md).
-      echo "Пропускаю $img: сервис admin в профиле, деплой его не поднимает"
+    astro-soul/admin|astro-soul/admin:*)
+      # Переходный период: без переопределения image в host-edge.yml admin
+      # резолвится в локальное имя, которого нет в registry. Статус
+      # admin-сервиса проверяется отдельным шагом в конце деплоя.
+      echo "Пропускаю $img: не GHCR-образ админки (ожидается $admin_ref)"
       continue
       ;;
   esac
@@ -291,6 +302,23 @@ case "$health" in
     exit 1
     ;;
 esac
+
+# Б-2: админка — сервис compose (профиль admin), отдельным последним шагом:
+# падение панели не откатывает уже выложенный и здоровый мини-апп, но и молча
+# пропустить его нельзя (раньше панель «тихо» перезаписывалась rsync-статикой).
+if [[ "$health" != "ok" ]]; then
+  echo "ВНИМАНИЕ: health=$health — админка не обновляется; разберись с мини-аппом и повтори deploy" >&2
+elif [[ "$admin_configured" -ne 1 ]]; then
+  die "мини-апп выложен и здоров, но админка НЕ обновлена: в deploy/host-edge.yml нет image $admin_ref для сервиса admin (шаблон в docs/DEPLOY.md). Старый путь rsync в /var/www/admin удалён — добавь блок admin в host-edge.yml и повтори deploy с тем же тегом"
+else
+  echo "Админка: --profile admin up -d admin ($admin_ref)"
+  "${COMPOSE[@]}" --profile admin up -d admin
+  admin_cid="$("${COMPOSE[@]}" --profile admin ps -q admin || true)"
+  [[ -n "$admin_cid" ]] || die "админка не поднялась: нет контейнера admin (мини-апп выложен и здоров)"
+  [[ "$(docker inspect -f '{{.State.Running}}' "$admin_cid")" == "true" ]] || \
+    die "админка не поднялась: контейнер admin не работает (мини-апп выложен и здоров)"
+  echo "Админка поднята: $admin_ref"
+fi
 
 # prune без -a трогает только dangling-слои: все теги (в том числе последние
 # три и предыдущий для отката) остаются на месте.

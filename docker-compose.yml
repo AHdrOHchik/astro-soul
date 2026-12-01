@@ -238,6 +238,7 @@ services:
       dockerfile: docker/admin.Dockerfile
       args:
         VITE_API_BASE_URL: ${VITE_API_BASE_URL:-}
+        VITE_TG_BOT_USERNAME: ${VITE_TG_BOT_USERNAME:-}
     image: astro-soul/admin:${IMAGE_TAG:-local}
     container_name: astro-soul-admin
     profiles: ['admin']
