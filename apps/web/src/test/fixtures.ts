@@ -21,6 +21,7 @@ import type {
   ReportSection,
   Solar,
   SolarSection,
+  SolarStatus,
 } from '../api';
 import { ApiError, type ApiErrorCode } from '../api';
 import { CONSENT_VERSION } from '../i18n/ru';
@@ -365,6 +366,28 @@ export const SOLAR_BIRTH_TZ = 'Europe/Moscow';
 
 /** A zone two hours east of it: the same moments must read differently, and only because the data says so. */
 export const SOLAR_OTHER_TZ = 'Asia/Yekaterinburg';
+
+/**
+ * `422 solar_already_exists` as iteration 50 sends it: the answer names the year that exists, so the person
+ * can be taken to it without a second order.
+ *
+ * `solar_id` is optional on purpose: the contract in this repository (1.7.0) does not declare it, and a
+ * server before iteration 50 named only the order (`report_id`) — a year cannot be opened by that.
+ */
+export function solarAlreadyExists(options: { solarId?: string | null; status?: SolarStatus } = {}): ApiError {
+  const { solarId = SOLAR_ID, status = 'ready' } = options;
+  return apiError('VALIDATION_FAILED', {
+    status: 422,
+    serverMessage: 'Карта года на этот солярный год уже собрана — открой её',
+    requestId: 'req-solar-422',
+    details: {
+      reason: 'solar_already_exists',
+      report_id: SOLAR_REPORT_ID,
+      ...(solarId === null ? {} : { solar_id: solarId }),
+      status,
+    },
+  });
+}
 
 /** A failed year: the right came back, the rebuild is free. */
 export const solarFailed: Solar = {

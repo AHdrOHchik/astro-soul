@@ -17,6 +17,7 @@ import {
   SOLAR_OTHER_TZ,
   solarBorders,
   solarFailed,
+  solarAlreadyExists,
   solarNoBirthTime,
   solarPending,
   solarReady,
@@ -112,25 +113,76 @@ describe('SolarScreen: ordering the year', () => {
     expect(keys.current(chart.chart_id, 'solar')).not.toBe(firstKey);
   });
 
-  it('treats `solar_already_exists` as news, not as an error, and never turns a report id into a year id', async () => {
+  it('opens the year the server named in `solar_already_exists`: one tap, no error, no second order', async () => {
     const api = fakeApi();
-    api.createSolar.mockRejectedValueOnce(
-      apiError('VALIDATION_FAILED', {
-        status: 422,
-        serverMessage: 'Карта года на этот год уже есть',
-        details: { reason: 'solar_already_exists', report_id: 'report-of-the-year', status: 'pending' },
-      }),
-    );
+    api.createSolar.mockRejectedValueOnce(solarAlreadyExists({ solarId: SOLAR_ID, status: 'ready' }));
+    api.getSolar.mockResolvedValue(solarReady);
+    const { user } = setup({ api });
+
+    await user.click(build());
+
+    // The year is on screen with its chapters: the tap that asked for a year opened the one that exists.
+    expect(await screen.findByRole('heading', { level: 2, name: solarSections[0]?.title ?? '' })).toBeInTheDocument();
+    expect(screen.getByText(solarSections[0]?.body_md ?? '')).toBeInTheDocument();
+
+    // Not news of a failure and not a dead end: no error, no «год уже есть», no retry.
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText(copy.existsTitle)).not.toBeInTheDocument();
+    expect(screen.queryByText(copy.orderFailedTitle)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: copy.retry })).not.toBeInTheDocument();
+
+    // The existing year is read by its own id, named by the server, and read once.
+    expect(api.getSolar).toHaveBeenCalledTimes(1);
+    expect(api.getSolar.mock.calls[0]?.[0]).toBe(SOLAR_ID);
+  });
+
+  it('asks the server once to order and once to read: the right is not spent again by the existing year', async () => {
+    const api = fakeApi();
+    api.createSolar.mockRejectedValueOnce(solarAlreadyExists({ solarId: SOLAR_ID, status: 'ready' }));
+    const { user } = setup({ api });
+
+    await user.click(build());
+    await screen.findByRole('heading', { level: 2, name: solarSections[0]?.title ?? '' });
+
+    // One order attempted, one year read: no second POST, and nothing of the order repeated.
+    expect(api.createSolar).toHaveBeenCalledTimes(1);
+    expect(api.getSolar).toHaveBeenCalledTimes(1);
+    // The year that was read is the one the answer named, not one the app made up from the order.
+    expect(api.getSolar.mock.calls[0]?.[0]).toBe(SOLAR_ID);
+  });
+
+  it('keeps the key of the attempt after `solar_already_exists`: a repeat is still not a second order', async () => {
+    const api = fakeApi();
+    api.createSolar.mockRejectedValueOnce(solarAlreadyExists({ solarId: SOLAR_ID }));
+    const keys = fakeKeys();
+    const { user } = setup({ api, keys });
+
+    await user.click(build());
+    await screen.findByRole('heading', { level: 2, name: solarSections[0]?.title ?? '' });
+
+    // The key sent with the attempt is the key the app still holds: no order was made, so none was renewed.
+    const sentKey = api.createSolar.mock.calls[0]?.[1];
+    expect(sentKey).toEqual(expect.any(String));
+    expect(keys.current(chart.chart_id, 'solar')).toBe(sentKey);
+    expect(api.createSolar).toHaveBeenCalledTimes(1);
+  });
+
+  it('says the year already exists as news when an older server names no year, and offers no retry', async () => {
+    const api = fakeApi();
+    // A server before iteration 50: `details` carries the order, and no `solar_id`.
+    api.createSolar.mockRejectedValueOnce(solarAlreadyExists({ solarId: null, status: 'ready' }));
     const { user } = setup({ api });
 
     await user.click(build());
 
     expect(await screen.findByRole('heading', { level: 2, name: copy.existsTitle })).toBeInTheDocument();
-    expect(screen.getByText(copy.existsPending)).toBeInTheDocument();
-    // Not a failure: nothing is announced as an error, and no order failure is named.
+    expect(screen.getByText(copy.existsReady)).toBeInTheDocument();
+    // Why the year cannot be opened from here is said plainly, and nothing that sounds like a failure.
+    expect(screen.getByText(copy.existsNoId)).toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.queryByText(copy.orderFailedTitle)).not.toBeInTheDocument();
-    // The contract gives a report id here, and a year is opened by its own id: the app asks for no year it made up.
+    expect(screen.queryByRole('button', { name: copy.retry })).not.toBeInTheDocument();
+    // No year id was invented out of the order's `report_id`, so no year was asked for.
     expect(api.getSolar).not.toHaveBeenCalled();
   });
 

@@ -184,7 +184,15 @@ function Flow({
     );
   }
   if (view.kind === 'exists') {
-    return <StateView title={copy.existsTitle} text={view.status === 'ready' ? copy.existsReady : copy.existsPending} />;
+    // The year is there and the server named no id for it: said as news — not as an error, and with no
+    // «Попробовать снова» (there is nothing to order: the year already exists).
+    return (
+      <StateView
+        title={copy.existsTitle}
+        text={view.status === 'ready' ? copy.existsReady : copy.existsPending}
+        note={copy.existsNoId}
+      />
+    );
   }
   if (view.kind === 'error') {
     if (view.from === 'load') {

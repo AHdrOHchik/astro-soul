@@ -17,7 +17,11 @@ import {
   mePaid,
   meWithChart,
   REPORT_ID,
+  SOLAR_ID,
+  solarAlreadyExists,
   solarNoBirthTime,
+  solarReady,
+  solarSections,
   report,
   sections,
   setupUser,
@@ -146,6 +150,30 @@ describe('App shell: the bottom panel is always there', () => {
     expect(await screen.findByText('17 мая 2026, 07:12')).toBeInTheDocument();
     expect(screen.getByText('17 мая 2027, 13:05')).toBeInTheDocument();
     expect(screen.queryByText(/\d{4}-\d{2}-\d{2}T/u)).not.toBeInTheDocument();
+    const nav = expectPanel();
+    expect(within(nav).getByRole('button', { name: 'Кабинет' })).toHaveAttribute('aria-current', 'page');
+  });
+
+  it('opens the year that already exists from one tap in the cabinet, without a second order', async () => {
+    const { api, user } = returning(mePaid, (fake) => {
+      // The server says the year exists and names it: the tap that asked for a year must land in that year.
+      fake.createSolar.mockRejectedValueOnce(solarAlreadyExists({ solarId: SOLAR_ID }));
+      fake.getSolar.mockResolvedValue(solarReady);
+    });
+
+    await screen.findByRole('heading', { name: ru.chart.title, level: 1 });
+    await user.click(tab('Кабинет'));
+    await screen.findByRole('heading', { name: ru.settings.title, level: 1 });
+    await user.click(screen.getByRole('button', { name: ru.solar.entryBuild }));
+
+    // One tap, and the chapters of the existing year are on screen — no message about an error, no retry.
+    expect(await screen.findByRole('heading', { level: 2, name: solarSections[0]?.title ?? '' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { level: 2, name: ru.solar.existsTitle })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: ru.solar.retry })).not.toBeInTheDocument();
+    expect(api.createSolar).toHaveBeenCalledTimes(1);
+    expect(api.getSolar).toHaveBeenCalledTimes(1);
+    expect(api.getSolar.mock.calls[0]?.[0]).toBe(SOLAR_ID);
+    // The panel of the navigation is still the shell's, and the cabinet keeps its tab.
     const nav = expectPanel();
     expect(within(nav).getByRole('button', { name: 'Кабинет' })).toHaveAttribute('aria-current', 'page');
   });
