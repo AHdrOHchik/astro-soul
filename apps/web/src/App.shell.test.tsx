@@ -173,6 +173,8 @@ describe('App shell: the bottom panel is always there', () => {
     expect(api.createSolar).toHaveBeenCalledTimes(1);
     expect(api.getSolar).toHaveBeenCalledTimes(1);
     expect(api.getSolar.mock.calls[0]?.[0]).toBe(SOLAR_ID);
+    // The right to the year was not spent again, and no report was ordered on the way: one order, one read.
+    expect(api.orderReport).not.toHaveBeenCalled();
     // The panel of the navigation is still the shell's, and the cabinet keeps its tab.
     const nav = expectPanel();
     expect(within(nav).getByRole('button', { name: 'Кабинет' })).toHaveAttribute('aria-current', 'page');

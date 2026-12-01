@@ -122,6 +122,56 @@ describe('usePlans', () => {
     expect(await screen.findByText('plans:')).toBeInTheDocument();
   });
 
+  it('forgets an empty answer, so the next screen waits for the server instead of reading «цены нет»', async () => {
+    const api = fakeApi();
+    api.getPlans.mockResolvedValueOnce([]).mockResolvedValueOnce(cataloguePlans);
+    const first = render(<Probe api={api} />);
+
+    // The screen that asked sees the empty answer it got: a price list can be empty for a moment.
+    expect(await screen.findByText('plans:')).toBeInTheDocument();
+    first.unmount();
+
+    render(<Probe api={api} />);
+    // The next screen does not inherit it: nothing is said about the prices until the server answers again.
+    expect(screen.getByRole('status')).toHaveTextContent('loading');
+    expect(screen.getByRole('status')).not.toHaveTextContent('plans:');
+
+    expect(await screen.findByText(new RegExp(`plans:.*one_149=${String(cataloguePlans[0]?.stars)}`))).toBeInTheDocument();
+    expect(api.getPlans).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not hand a failure to a screen that has not asked', async () => {
+    const api = fakeApi();
+    api.getPlans.mockRejectedValueOnce(apiError('INTERNAL', { status: 500 }));
+    const first = render(<Probe api={api} />);
+
+    expect(await screen.findByText('failed')).toBeInTheDocument();
+    first.unmount();
+
+    // A screen that does not need the price must not learn about a failure it did not cause.
+    function Idle() {
+      const plans = usePlans(api, { enabled: false });
+      return <p role="status">{plans.plans === null && !plans.loading ? (plans.failed ? 'failed' : 'not asked') : 'asked'}</p>;
+    }
+    render(<Idle />);
+
+    expect(screen.getByRole('status')).toHaveTextContent('not asked');
+  });
+
+  it('asks again when the person comes back to the app', async () => {
+    const api = fakeApi();
+    render(<Probe api={api} />);
+    expect(await screen.findByText(/plans:/)).toBeInTheDocument();
+    expect(api.getPlans).toHaveBeenCalledTimes(1);
+
+    // The mini-app was hidden and is back: the price of before the departure is worth asking again.
+    window.dispatchEvent(new Event('focus'));
+
+    await waitFor(() => {
+      expect(api.getPlans).toHaveBeenCalledTimes(2);
+    });
+  });
+
   it('survives a screen that leaves while the answer is on its way', async () => {
     const api = fakeApi();
     let resolve: (plans: typeof cataloguePlans) => void = () => undefined;
